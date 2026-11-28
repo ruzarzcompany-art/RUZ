@@ -621,7 +621,12 @@ export async function savePreview(branch: BranchRow, cameraNumber: string, image
     .where(and(eq(surveillanceCameras.branchId, branch.id), eq(surveillanceCameras.cameraNumber, cameraNumber)));
   if (!camera) return false;
   await saveImage(latestImageKey(camera.id), image, "image/jpeg");
-  await db.update(surveillanceCameras).set({ lastFrameAt: new Date() }).where(eq(surveillanceCameras.id, camera.id));
+  // لقطة وصلت = الكاميرا تعمل: يُمسح خطأ «لم تصل لقطات» القديم وعدّاد الإخفاق، وإلا
+  // بقيا ظاهرين إلى الأبد على الكاميرا التي أُوقف كشفها الآلي (لا تحليل يمسحهما).
+  await db
+    .update(surveillanceCameras)
+    .set({ lastFrameAt: new Date(), ...(camera.consecutiveFailures > 0 ? { consecutiveFailures: 0, lastError: "" } : {}) })
+    .where(eq(surveillanceCameras.id, camera.id));
   // الكاميرات المفعّل عليها الكشف الآلي تُحلَّل بهذه اللقطة حين يحين موعدها.
   await analysePreviewIfDue(camera, branch, image).catch((error) => {
     console.error("[edge] تعذّر تحليل لقطة الكاميرا", camera.cameraNumber, error);
