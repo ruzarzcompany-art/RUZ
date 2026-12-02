@@ -4,6 +4,7 @@
  *   POST   /api/bank/import        رفع حركات كشف البنك (تُقرأ في المتصفح)
  *   GET    /api/bank/reconcile     المطابقة: المبيعات، المشتريات، البنود، الجهات
  *   PUT    /api/bank/rules         تثبيت أسماء الجهات وبنودها
+ *   PUT    /api/bank/transactions/:id/direction  توجيه حركة واحدة (يغلب قاعدة جهتها)
  *   DELETE /api/bank/transactions  حذف حركات فترة (لإعادة الرفع)
  */
 
@@ -12,7 +13,7 @@ import { requireAuth, type AuthedRequest } from "../auth.js";
 import { clientIp, recordAudit } from "../audit.js";
 import { PERMISSIONS, requirePermission } from "../rbac.js";
 import { asDateOnly, asId, asNumber, asString } from "../validate.js";
-import { BANK_CATEGORIES, deleteTransactions, importBankRows, reconcile, saveRules, type BankRowInput } from "../bank.js";
+import { BANK_CATEGORIES, deleteTransactions, importBankRows, reconcile, saveRules, setTransactionDirection, type BankRowInput } from "../bank.js";
 import { businessDateNow } from "../dayClose.js";
 import { loadBranch } from "./surveillance.js";
 import { syncBankTransfersSince } from "./finance.js";
@@ -117,6 +118,38 @@ bankRouter.put("/bank/rules", ...canManage, async (req: AuthedRequest, res: Resp
   });
   await relink(branch.id);
   res.json({ ok: true, saved, message: `ثُبّتت ${saved} جهة.` });
+});
+
+bankRouter.put("/bank/transactions/:id/direction", ...canManage, async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const branch = await branchOf(req, body.branchId);
+  const id = asId(req.params.id);
+  if (!branch || !id) {
+    res.status(400).json({ ok: false, error: "اختر الفرع والحركة" });
+    return;
+  }
+  // بند فارغ = إرجاع الحركة لقاعدة جهتها
+  const category = (asString(body.category, 40) ?? "").trim() || null;
+  const name = (asString(body.mappedName, 120) ?? "").trim();
+  if (category !== null && !(category in BANK_CATEGORIES)) {
+    res.status(400).json({ ok: false, error: "بند غير معروف" });
+    return;
+  }
+  const done = await setTransactionDirection(branch.id, id, category, name);
+  if (!done) {
+    res.status(404).json({ ok: false, error: "الحركة غير موجودة" });
+    return;
+  }
+  await recordAudit({
+    actorEmployeeId: req.employee!.id,
+    action: "bank.direction",
+    entityType: "bank_transaction",
+    entityId: id,
+    after: { category, mappedName: name },
+    ipAddress: clientIp(req),
+  });
+  await relink(branch.id);
+  res.json({ ok: true, message: category ? "وُجّهت الحركة." : "أُعيدت الحركة لقاعدة جهتها." });
 });
 
 bankRouter.delete("/bank/transactions", ...canManage, async (req: AuthedRequest, res: Response) => {

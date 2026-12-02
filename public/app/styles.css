@@ -2494,3 +2494,10 @@ select option {
 .sup-mine {
   margin-top: 1rem;
 }
+
+/* البنك والمطابقة: خانة «الاسم المطابق» (قائمة مورد / طريقة دفع / توجيه حر) */
+.bank-name {
+  min-width: 12rem;
+  max-width: 22rem;
+  width: 100%;
+}

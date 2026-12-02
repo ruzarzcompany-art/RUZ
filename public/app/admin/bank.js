@@ -4,12 +4,26 @@
  * كشف البنك (Excel/CSV) يُقرأ هنا في المتصفح بمكتبة SheetJS، وتُرسل حركاته
  * فقط إلى الخادم. بعدها تُثبَّت أسماء الجهات مرة واحدة، فيطابق الخادم
  * الإيداعات بمستحقات فوديكس والتحويلات بمشتريات الموردين.
+ *
+ * «الاسم المطابق» يُختار من قائمة: المورد كما في الفواتير (أو «بدون مطابقة»)،
+ * طريقة الدفع في فوديكس، ولبقية البنود توجيه اختياري (اسم العهدة، نوع الإيراد…).
+ * ولأي حركة بعينها توجيه يدوي من جدول «حركات الكشف».
  */
 
 import { api, el, formatMoney, setAlert, setBusy, todayIso } from "../api.js";
 
 const XLSX_URL = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/xlsx.mjs";
-const state = { can: () => false, data: null, branchId: () => "" };
+const state = { can: () => false, data: null, branchId: () => "", txFilter: "" };
+
+/** توجيهات مقترحة لكل بند (تُضاف إليها التوجيهات التي سبق استعمالها). */
+const DIRECTION_HINTS = {
+  credit_card: ["عهدة البطاقة الائتمانية"],
+  custody: ["عهدة مشتريات", "عهدة مدير الفرع"],
+  other_income: ["دعم حكومي (منشآت)", "استرداد من مورد", "تمويل / قرض", "تحويل من حساب آخر"],
+  owner: ["سحب المالك", "إيداع المالك"],
+  operating_expenses: ["إيجار المحل", "سكن العمال", "صيانة", "نقل ومواصلات"],
+};
+let nameControlSeq = 0;
 
 const money = (v) => (v === null || v === undefined ? "—" : formatMoney(v));
 const alertBox = () => el("fh-alert");
@@ -163,31 +177,72 @@ async function upload(event) {
 
 /* ── العرض ─────────────────────────────────────────────────────── */
 
+/**
+ * خانة «الاسم المطابق» حسب البند:
+ *   مورد   ← قائمة بأسماء الموردين كما في الفواتير + «بدون مطابقة»
+ *   مبيعات ← قائمة بطرق الدفع في فوديكس
+ *   غيرهما ← توجيه اختياري يُكتب أو يُختار (اسم العهدة، نوع الإيراد…) ويجوز تركه فارغاً
+ */
+function nameControl(d, { category, value, suggested = "", disabled = false }) {
+  const pick = (options, current) => {
+    const node = h("select", { disabled, className: "bank-name" }, options.map(([v, text]) => h("option", { value: v }, text)));
+    node.value = current;
+    return node;
+  };
+  const withCurrent = (names, current, missingNote) => {
+    const opts = names.map((n) => [n, n]);
+    if (current && !names.includes(current)) opts.unshift([current, `${current} ${missingNote}`]);
+    return opts;
+  };
+  const supplierValue = category === "supplier" ? suggested || value : "";
+  const supplier = pick([["", "— بدون مطابقة (لا فاتورة لها) —"], ...withCurrent(d.supplierNames, supplierValue, "(لا فواتير بهذا الاسم)")], supplierValue);
+  const salesValue = category === "sales_provider" ? value : "";
+  const sales = pick([["", "— اختر طريقة الدفع —"], ...withCurrent(d.methodNames, salesValue, "(غير موجودة في فوديكس)")], salesValue);
+  const listId = `bank-dir-${++nameControlSeq}`;
+  const list = h("datalist", { id: listId });
+  const free = h("input", { type: "text", className: "bank-name", list: listId, placeholder: "التوجيه (اختياري)", disabled });
+  free.value = category === "supplier" || category === "sales_provider" ? "" : value;
+  const node = h("span", {}, supplier, sales, free, list);
+  const sync = (c) => {
+    supplier.hidden = c !== "supplier";
+    sales.hidden = c !== "sales_provider";
+    free.hidden = c === "supplier" || c === "sales_provider";
+    const names = [...new Set([...(DIRECTION_HINTS[c] ?? []), ...(d.directionNames?.[c] ?? [])])];
+    list.replaceChildren(...names.map((n) => h("option", { value: n })));
+    free.placeholder = c === "credit_card" || c === "custody" ? "اسم العهدة (اختياري)" : c === "other_income" ? "نوع الإيراد (اختياري)" : "التوجيه (اختياري)";
+  };
+  sync(category);
+  return {
+    node,
+    sync,
+    value: (c) => (c === "supplier" ? supplier.value : c === "sales_provider" ? sales.value : free.value.trim()),
+  };
+}
+
 function partiesCard(d) {
   const cats = d.categoryLabels;
-  const listId = (k) => `bank-names-${k}`;
-  const datalists = [
-    h("datalist", { id: listId("sales") }, d.methodNames.map((n) => h("option", { value: n }))),
-    h("datalist", { id: listId("supplier") }, d.supplierNames.map((n) => h("option", { value: n }))),
-  ];
   const editable = state.can("settlements.manage");
+  let suggestions = 0;
   const rows = d.parties.map((p) => {
     const cat = h(
       "select",
       { disabled: !editable },
       Object.entries(cats).map(([k, v]) => h("option", { value: k, selected: k === p.rule.category }, v)),
     );
-    const name = h("input", { type: "text", value: p.rule.mappedName, placeholder: "الاسم المطابق", disabled: !editable });
+    const name = nameControl(d, { category: p.rule.category, value: p.rule.mappedName, suggested: p.suggestedName, disabled: !editable });
     const lag = h("input", { type: "number", min: "0", max: "30", step: "1", value: String(p.rule.lagDays), style: "width:4.5em", disabled: !editable });
     const sync = () => {
-      const c = cat.value;
-      name.hidden = !(c === "sales_provider" || c === "supplier");
-      lag.hidden = c !== "sales_provider";
-      name.setAttribute("list", c === "sales_provider" ? listId("sales") : listId("supplier"));
-      name.placeholder = c === "sales_provider" ? "طريقة الدفع في فوديكس" : "اسم المورد";
+      name.sync(cat.value);
+      lag.hidden = cat.value !== "sales_provider";
     };
     cat.addEventListener("change", sync);
     sync();
+    // مورد اسمه ليس في الفواتير: إما اقتراح بأقرب اسم ينتظر التثبيت، أو يحتاج اختياراً
+    let status = p.rule.confirmed ? badge("مثبّت", "badge--ok") : badge("مقترح", "badge--warn");
+    if (p.rule.category === "supplier" && !p.nameFound) {
+      if (p.suggestedName) suggestions++;
+      status = p.suggestedName ? badge("اقتراح مورد — راجعه ثم ثبّت", "badge--warn") : badge("اختر المورد", "badge--warn");
+    }
     const tr = h(
       "tr",
       {},
@@ -196,11 +251,11 @@ function partiesCard(d) {
       h("td", {}, String(p.count)),
       h("td", {}, money(p.total)),
       h("td", {}, cat),
-      h("td", {}, name),
+      h("td", {}, name.node),
       h("td", {}, lag),
-      h("td", {}, p.rule.confirmed ? badge("مثبّت", "badge--ok") : badge("مقترح", "badge--warn")),
+      h("td", {}, status),
     );
-    tr._rule = () => ({ counterparty: p.counterparty, category: cat.value, mappedName: name.hidden ? "" : name.value.trim(), lagDays: Number(lag.value) || 0 });
+    tr._rule = () => ({ counterparty: p.counterparty, category: cat.value, mappedName: name.value(cat.value), lagDays: Number(lag.value) || 0 });
     return tr;
   });
   const save = h("button", { type: "button", className: "btn btn--primary btn--sm" }, "تثبيت الأسماء");
@@ -218,9 +273,9 @@ function partiesCard(d) {
     h(
       "p",
       { className: "hint" },
-      "راجع البند والاسم المقترح لكل جهة ثم اضغط «تثبيت الأسماء» مرة واحدة؛ الكشوف القادمة توزَّع تلقائياً. مهلة الوصول = بعد كم يوم يصل مبلغ اليوم للبنك (1 لفودكس باي والشبكة، 0 للتطبيقات التي تحوّل على دفعات).",
+      "اختر لكل جهة بندها واسمها المطابق ثم اضغط «تثبيت الأسماء»؛ الكشوف القادمة توزَّع تلقائياً. المورد يُختار باسمه كما في الفواتير (أو «بدون مطابقة» لدفعة لا فاتورة لها)، وسداد البطاقة والعهد والإيراد يُكتب لها توجيه اختياري أو تُترك فارغة. مهلة الوصول = بعد كم يوم يصل مبلغ اليوم للبنك (1 لفودكس باي والشبكة، 0 للتطبيقات التي تحوّل على دفعات).",
     ),
-    datalists,
+    suggestions ? h("p", { className: "hint" }, `اقترح البرنامج أقرب اسم مورد في الفواتير لـ${suggestions} جهة — راجع الاقتراح ثم اضغط «تثبيت الأسماء» ليُعتمد.`) : null,
     table(["الجهة في كشف البنك", "الاتجاه", "عدد", "المبلغ", "البند", "الاسم المطابق", "مهلة الوصول (يوم)", "الحالة"], rows),
     editable ? h("div", { className: "row" }, save) : null,
   );
@@ -328,13 +383,14 @@ function filteredPurchases(d) {
   );
   const map = new Map();
   for (const l of lines) {
-    const s = map.get(l.supplier) ?? { supplier: l.supplier, invoices: 0, invoiceCount: 0, paid: 0, payments: 0 };
+    const s = map.get(l.supplier) ?? { supplier: l.supplier, invoices: 0, invoiceCount: 0, paid: 0, payments: 0, unlinked: false };
     if (l.kind === "invoice") {
       s.invoices += l.amount;
       s.invoiceCount++;
     } else {
       s.paid += l.amount;
       s.payments++;
+      if (l.unlinked) s.unlinked = true;
     }
     map.set(l.supplier, s);
   }
@@ -345,7 +401,8 @@ function filteredPurchases(d) {
 }
 
 function purchaseResult(s) {
-  if (!s.invoiceCount) return badge("دفعة بلا فاتورة مسجّلة", "badge--warn");
+  // «بدون مطابقة» مثبّتة عمداً لا تُعدّ خللاً؛ غيرها يحتاج اختيار المورد في «تثبيت الجهات»
+  if (!s.invoiceCount) return s.unlinked ? badge("بلا فاتورة — مثبّتة") : badge("دفعة بلا فاتورة — اختر المورد في «تثبيت الجهات»", "badge--warn");
   if (!s.payments) return badge("فاتورة لم تُدفع من البنك", "");
   return diffBadge(s.difference, s.invoices);
 }
@@ -356,7 +413,7 @@ function printPurchases(d) {
   const f = pur.filters;
   const totalInv = summary.reduce((a, s) => a + s.invoices, 0);
   const totalPaid = summary.reduce((a, s) => a + s.paid, 0);
-  const resultText = (s) => (!s.invoiceCount ? "دفعة بلا فاتورة" : !s.payments ? "لم تُدفع من البنك" : Math.abs(s.difference) < 0.01 ? "مطابق" : `${s.difference < 0 ? "ناقص" : "زائد"} ${money(Math.abs(s.difference))}`);
+  const resultText = (s) => (!s.invoiceCount ? (s.unlinked ? "بلا فاتورة (مثبّتة)" : "دفعة بلا فاتورة") : !s.payments ? "لم تُدفع من البنك" : Math.abs(s.difference) < 0.01 ? "مطابق" : `${s.difference < 0 ? "ناقص" : "زائد"} ${money(Math.abs(s.difference))}`);
   const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>مطابقة المشتريات</title>
 <style>@page{size:A4;margin:12mm}body{font-family:Tahoma,Arial,sans-serif;color:#111}h1{font-size:18px;margin:0 0 4px}h3{font-size:14px;margin:16px 0 6px}.meta{font-size:12px;color:#444}
 table{width:100%;border-collapse:collapse;font-size:11px}th,td{border:1px solid #999;padding:4px;text-align:right}th{background:#eee}tfoot td{font-weight:bold;background:#f6f6f6}</style></head>
@@ -485,10 +542,48 @@ function purchasesCard(d) {
       h("button", { type: "button", className: "btn btn--ghost btn--xs", onClick: () => printPurchases(d) }, "طباعة"),
     ),
     body,
-    h("p", { className: "hint" }, "الفواتير من مشتريات فوديكس (بتاريخ الفاتورة) واستلام البضاعة غير النقدي، والتحويلات من كشف البنك. الفلاتر تعمل داخل الفترة المحمّلة أعلى الصفحة («من / إلى» ثم «عرض»). اكتب اسم المورد في «تثبيت الجهات» كما هو في الفواتير حتى تلتقي الدفعة بفاتورتها."),
+    h("p", { className: "hint" }, "الفواتير من مشتريات فوديكس (بتاريخ الفاتورة) واستلام البضاعة غير النقدي، والتحويلات من كشف البنك. الفلاتر تعمل داخل الفترة المحمّلة أعلى الصفحة («من / إلى» ثم «عرض»). اختر اسم المورد في «تثبيت الجهات» من قائمة أسماء الفواتير حتى تلتقي الدفعة بفاتورتها، أو «بدون مطابقة» إن لم تكن لها فاتورة."),
   );
   draw();
   return card;
+}
+
+/** العهد وسداد البطاقة الائتمانية ↔ فواتير الموردين التي لم يخرج لها تحويل من البنك. */
+function custodyCard(d) {
+  const c = d.custody;
+  if (!c || !c.accounts.length) return null;
+  const diff = c.difference;
+  return h(
+    "section",
+    { className: "card" },
+    h("h3", { className: "card__title card__title--sm" }, "العهد وسداد البطاقة الائتمانية"),
+    h(
+      "div",
+      { className: "fin-tiles" },
+      tile("المحوّل للبطاقة والعهد", money(c.funded), "", `${c.accounts.reduce((a, x) => a + x.count, 0)} حركة`),
+      tile("فواتير لم تُدفع من البنك", money(c.unpaidTotal), "", `${c.unpaidSuppliers.length} مورد`),
+      tile(
+        "الفرق",
+        money(Math.abs(diff)),
+        Math.abs(diff) < 0.01 ? "good" : "warn",
+        Math.abs(diff) < 0.01 ? "مطابق" : diff > 0 ? "مسدَّد للعهد أكثر من الفواتير — مصروف بلا فاتورة مسجّلة" : "فواتير أكثر من المسدَّد — دُفعت نقداً أو لم تُسدَّد بعد",
+      ),
+    ),
+    table(
+      ["العهدة", "البند", "المحوّل لها", "المردود منها", "عدد الحركات"],
+      c.accounts.map((a) => h("tr", {}, h("td", {}, a.name), h("td", {}, d.categoryLabels[a.category] ?? a.category), h("td", {}, money(a.funded)), h("td", {}, a.returned ? money(a.returned) : "—"), h("td", {}, String(a.count)))),
+    ),
+    c.unpaidSuppliers.length
+      ? [
+          h("h4", { className: "card__title card__title--xs" }, "فواتير موردين بلا تحويل بنكي (المرجَّح أنها دُفعت بالبطاقة أو العهدة أو نقداً)"),
+          table(
+            ["المورد", "الفواتير", "العدد"],
+            c.unpaidSuppliers.map((u) => h("tr", {}, h("td", {}, u.supplier), h("td", {}, money(u.invoices)), h("td", {}, String(u.invoiceCount)))),
+          ),
+        ]
+      : null,
+    h("p", { className: "hint" }, "المقارنة هنا بالمجموع: ما حُوِّل من البنك للبطاقة والعهد مقابل فواتير الموردين التي لم يخرج لها تحويل بنكي في الفترة. لتحويل أي جهة إلى عهدة اختر لها بند «عهدة» في «تثبيت الجهات» واكتب اسم العهدة."),
+  );
 }
 
 function categoriesCard(d) {
@@ -498,36 +593,85 @@ function categoriesCard(d) {
     h("h3", { className: "card__title card__title--sm" }, "البنود"),
     table(
       ["البند", "وارد", "صادر", "عدد الحركات"],
-      d.categories.map((c) => h("tr", {}, h("td", {}, c.label), h("td", {}, c.credit ? money(c.credit) : "—"), h("td", {}, c.debit ? money(c.debit) : "—"), h("td", {}, String(c.count)))),
+      d.categories.flatMap((c) => [
+        h("tr", {}, h("td", {}, c.label), h("td", {}, c.credit ? money(c.credit) : "—"), h("td", {}, c.debit ? money(c.debit) : "—"), h("td", {}, String(c.count))),
+        ...(c.directions ?? []).map((x) => h("tr", {}, h("td", {}, `↳ ${x.name}`), h("td", {}, x.credit ? money(x.credit) : "—"), h("td", {}, x.debit ? money(x.debit) : "—"), h("td", {}, String(x.count)))),
+      ]),
     ),
   );
 }
 
+/** محرّر توجيه حركة واحدة: بند واسم يغلبان قاعدة جهتها، أو إرجاعها للقاعدة. */
+function directionEditor(d, t, colSpan) {
+  const cat = h("select", {}, Object.entries(d.categoryLabels).map(([k, v]) => h("option", { value: k }, v)));
+  cat.value = t.category;
+  const name = nameControl(d, { category: t.category, value: t.mappedName });
+  cat.addEventListener("change", () => name.sync(cat.value));
+  const send = async (button, body) => {
+    setBusy(button, true);
+    const res = await api(`/bank/transactions/${t.id}/direction`, { method: "PUT", body: { branchId: state.branchId(), ...body } });
+    setBusy(button, false);
+    setAlert(alertBox(), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
+    if (res.ok) await loadBank();
+  };
+  const save = h("button", { type: "button", className: "btn btn--primary btn--xs" }, "حفظ التوجيه");
+  save.addEventListener("click", () => send(save, { category: cat.value, mappedName: name.value(cat.value) }));
+  const reset = h("button", { type: "button", className: "btn btn--ghost btn--xs" }, "إرجاع لقاعدة الجهة");
+  reset.addEventListener("click", () => send(reset, { category: "" }));
+  const row = h("tr", {});
+  const cancel = h("button", { type: "button", className: "btn btn--ghost btn--xs" }, "إلغاء");
+  cancel.addEventListener("click", () => row.remove());
+  row.append(
+    h(
+      "td",
+      { colspan: String(colSpan) },
+      h("div", { className: "row row--wrap" }, h("span", { className: "hint" }, `توجيه هذه الحركة وحدها (${t.date} · ${money(t.credit || t.debit)}):`), cat, name.node, save, t.overridden ? reset : null, cancel),
+    ),
+  );
+  return row;
+}
+
 function transactionsCard(d) {
   const list = h("div");
+  const editable = state.can("settlements.manage");
   const filter = h(
     "select",
     {},
     h("option", { value: "" }, "كل البنود"),
     Object.entries(d.categoryLabels).map(([k, v]) => h("option", { value: k }, v)),
   );
+  filter.value = state.txFilter in d.categoryLabels ? state.txFilter : "";
+  const headers = ["التاريخ", "الجهة", "البند", "وارد", "صادر", "الرصيد", ...(editable ? [""] : [])];
   const render = () => {
+    state.txFilter = filter.value;
     const items = d.transactions.filter((t) => !filter.value || t.category === filter.value);
     list.replaceChildren(
       table(
-        ["التاريخ", "الجهة", "البند", "وارد", "صادر", "الرصيد"],
-        items.map((t) =>
-          h(
+        headers,
+        items.map((t) => {
+          const label = `${t.categoryLabel}${t.mappedName ? ` — ${t.mappedName}` : ""}`;
+          const tr = h(
             "tr",
             { title: t.description },
             h("td", {}, t.date),
             h("td", {}, t.counterparty),
-            h("td", {}, t.confirmed ? t.categoryLabel : `${t.categoryLabel} (مقترح)`),
+            h("td", {}, t.confirmed ? label : `${label} (مقترح)`, t.overridden ? [" ", badge("موجّهة يدوياً", "badge--ok")] : null),
             h("td", {}, t.credit ? money(t.credit) : ""),
             h("td", {}, t.debit ? money(t.debit) : ""),
             h("td", {}, money(t.balance)),
-          ),
-        ),
+          );
+          if (editable) {
+            const edit = h("button", { type: "button", className: "btn btn--ghost btn--xs", title: "توجيه هذه الحركة وحدها لبند أو اسم غير قاعدة جهتها" }, "توجيه");
+            edit.addEventListener("click", () => {
+              if (tr.nextSibling?._editorFor === t.id) return tr.nextSibling.remove();
+              const row = directionEditor(d, t, headers.length);
+              row._editorFor = t.id;
+              tr.after(row);
+            });
+            tr.append(h("td", {}, edit));
+          }
+          return tr;
+        }),
       ),
     );
   };
@@ -537,6 +681,7 @@ function transactionsCard(d) {
     "section",
     { className: "card" },
     h("div", { className: "card__head" }, h("h3", { className: "card__title card__title--sm" }, `حركات الكشف (${d.transactions.length})`), filter),
+    editable ? h("p", { className: "hint" }, "زر «توجيه» يغيّر بند حركة واحدة واسمها دون بقية حركات جهتها (مثلاً تحويل واحد للمالك هو إيجار والآخر سحب).") : null,
     list,
   );
 }
@@ -563,7 +708,7 @@ export async function loadBank() {
   }
   const salesExpected = res.sales.reduce((s, x) => s + x.expected, 0);
   const salesReceived = res.sales.reduce((s, x) => s + x.received, 0);
-  box.replaceChildren(
+  const cards = [
     res.startDate ? h("p", { className: "hint" }, `بداية الحسابات: ${res.startDate} — الحركات قبلها محفوظة ولا تدخل المطابقة.`) : null,
     h(
       "div",
@@ -577,9 +722,11 @@ export async function loadBank() {
     partiesCard(res),
     salesCard(res),
     purchasesCard(res),
+    custodyCard(res),
     categoriesCard(res),
     transactionsCard(res),
-  );
+  ];
+  box.replaceChildren(...cards.filter(Boolean));
 }
 
 async function removePeriod(button) {
