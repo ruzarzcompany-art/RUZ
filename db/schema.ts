@@ -2440,6 +2440,9 @@ export const bankTransactions = pgTable(
     uploadedByEmployeeId: integer("uploaded_by_employee_id").references(() => employees.id, {
       onDelete: "set null",
     }),
+    /** توجيه يدوي لهذه الحركة وحدها (يغلب قاعدة الجهة)؛ فارغ = تتبع قاعدة الجهة */
+    overrideCategory: text("override_category"),
+    overrideName: text("override_name"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -2459,10 +2462,14 @@ export const bankRules = pgTable(
     counterparty: text().notNull(),
     /**
      * sales_provider | supplier | salaries | government | utilities |
-     * bank_fees | credit_card | owner | other_income | other
+     * bank_fees | credit_card | custody | owner | other_income | other
      */
     category: text().notNull().default("other"),
-    /** اسم طريقة الدفع في فوديكس (للمبيعات) أو اسم المورد (للمشتريات) */
+    /**
+     * اسم طريقة الدفع في فوديكس (للمبيعات) أو اسم المورد كما في الفواتير
+     * (للمشتريات؛ فارغ = دفعة بلا فاتورة عمداً)، ولبقية البنود «التوجيه»:
+     * اسم العهدة أو نوع الإيراد أو المصروف (اختياري).
+     */
     mappedName: text("mapped_name").notNull().default(""),
     /** بعد كم يوم يصل مبلغ اليوم إلى البنك (0 = دفعات دورية) */
     lagDays: integer("lag_days").notNull().default(0),

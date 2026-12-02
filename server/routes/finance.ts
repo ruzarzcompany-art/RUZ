@@ -23,7 +23,7 @@ import {
   providerSettlementPayments,
   providerSettlements,
 } from "../../db/schema.js";
-import { loadRules, norm as normName } from "../bank.js";
+import { loadRules, norm as normName, txRule } from "../bank.js";
 import { financeStartDate } from "../financeStart.js";
 import { requireAuth, type AuthedRequest } from "../auth.js";
 import { clientIp, recordAudit } from "../audit.js";
@@ -633,7 +633,8 @@ export async function syncBankTransfers(branchId: number, year: number, month: n
   const deposits = new Map<string, typeof txs>();
   for (const tx of txs) {
     if (!(tx.credit > 0)) continue;
-    const rule = rules.get(tx.counterparty);
+    // التوجيه اليدوي للحركة يغلب قاعدة جهتها
+    const rule = txRule(tx, rules);
     if (!rule || rule.category !== "sales_provider" || !rule.mappedName) continue;
     const salesDate = shiftDate(tx.txDate, -(rule.lagDays || 0));
     if (salesDate < from || salesDate > to) continue;

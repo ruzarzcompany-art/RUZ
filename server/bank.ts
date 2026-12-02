@@ -9,6 +9,10 @@
  *   - الإيداعات ↔ مستحقات فوديكس لكل طريقة دفع (فودكس باي، الشبكة، التطبيقات)
  *     مع مهلة وصول بالأيام (مبيعات اليوم تصل بعد يوم مثلاً).
  *   - المسحوبات ↔ مشتريات الموردين (مشتريات فوديكس + استلام البضاعة غير النقدي).
+ *   - سداد البطاقة الائتمانية والعهد ↔ فواتير الموردين التي لم تُدفع من البنك.
+ *
+ * التوجيه: لكل جهة «اسم مطابق» يُختار من أسماء الفواتير (أو يُترك فارغاً عمداً)،
+ * ولأي حركة بعينها توجيه يدوي يغلب قاعدة جهتها (override_category/override_name).
  */
 
 import { and, asc, eq, gte, lte, ne, sql } from "drizzle-orm";
@@ -27,6 +31,7 @@ export const BANK_CATEGORIES: Record<string, string> = {
   utilities: "كهرباء وماء واتصالات",
   bank_fees: "رسوم وضريبة بنكية",
   credit_card: "سداد بطاقة ائتمانية",
+  custody: "عهدة (بطاقة / موظف)",
   owner: "سحب / إيداع المالك",
   operating_expenses: "مصروفات عمل",
   subscriptions: "اشتراكات وبرامج",
@@ -86,6 +91,72 @@ export function suggestRule(counterparty: string, description: string, isCredit:
   return isCredit ? { category: "other_income", mappedName: "", lagDays: 0 } : { category: "supplier", mappedName: counterparty, lagDays: 0 };
 }
 
+/** كلمات عامة لا تميّز مورداً عن آخر (بعد التوحيد بـ norm). */
+const GENERIC_WORDS = new Set(
+  ["مؤسسه", "شركه", "مصنع", "التجاريه", "للتجاره", "التجاره", "تجاريه", "المحدوده", "العالميه", "بن", "ابن", "للمواد", "الغذائيه", "est", "co", "company", "trading", "ltd", "llc", "establishment"],
+);
+const nameTokens = (s: string) =>
+  norm(s)
+    .replace(/[^\p{L}\p{N} ]/gu, " ")
+    .split(" ")
+    .filter((w) => w.length > 1);
+
+/**
+ * أقرب اسم مورد في الفواتير لاسم الجهة في كشف البنك (الكشف يقطع الاسم ويختصره).
+ * يُقترح فقط حين يكون الأقرب واضحاً بلا منافس؛ وإلا يُترك الاختيار للمالك.
+ */
+export function closestName(name: string, candidates: string[]): string {
+  const raw = nameTokens(name);
+  if (!raw.length) return "";
+  const lastRaw = raw[raw.length - 1];
+  // آخر كلمة قد تكون مقطوعة («الت» من «التجارية») — تُهمل إن كانت بداية كلمة عامة
+  const cutGeneric = [...GENERIC_WORDS].some((g) => g !== lastRaw && g.startsWith(lastRaw));
+  const mine = raw.filter((w, i) => !GENERIC_WORDS.has(w) && !(i === raw.length - 1 && cutGeneric));
+  if (!mine.length) return "";
+  const last = mine[mine.length - 1] === lastRaw ? lastRaw : "";
+  let best = "";
+  let bestScore = 0;
+  let tie = false;
+  for (const c of candidates) {
+    if (norm(c) === norm(name)) return c;
+    const theirs = nameTokens(c).filter((w) => !GENERIC_WORDS.has(w));
+    let score = 0;
+    for (const w of mine) {
+      if (theirs.includes(w)) score += 1;
+      else if (w === last && w.length >= 3 && theirs.some((t) => t.startsWith(w))) score += 0.75;
+    }
+    if (score > bestScore) {
+      best = c;
+      bestScore = score;
+      tie = false;
+    } else if (score === bestScore && score > 0) tie = true;
+  }
+  const enough = bestScore >= 2 || (bestScore >= 0.75 && mine.length === 1) || (bestScore >= 1.75 && mine.length === 2);
+  return enough && !tie ? best : "";
+}
+
+type RuleRow = { category: string; mappedName: string; lagDays: number };
+
+/**
+ * القاعدة السارية على حركة: توجيهها اليدوي إن وُجد، وإلا قاعدة جهتها المثبّتة.
+ * null = لا قاعدة مثبّتة ولا توجيه (تبقى على الاقتراح الآلي).
+ */
+export function txRule(
+  tx: { counterparty: string; overrideCategory: string | null; overrideName: string | null },
+  rules: Map<string, RuleRow>,
+): (RuleRow & { overridden: boolean }) | null {
+  const r = rules.get(tx.counterparty);
+  if (tx.overrideCategory && tx.overrideCategory in BANK_CATEGORIES) {
+    return {
+      category: tx.overrideCategory,
+      mappedName: tx.overrideName ?? "",
+      lagDays: r && r.category === tx.overrideCategory ? r.lagDays : 0,
+      overridden: true,
+    };
+  }
+  return r ? { category: r.category, mappedName: r.mappedName, lagDays: r.lagDays, overridden: false } : null;
+}
+
 export async function importBankRows(branchId: number, rows: BankRowInput[], employeeId: number | null) {
   const db = getDb();
   let inserted = 0;
@@ -130,7 +201,7 @@ function daysBetween(from: string, to: string) {
   return out;
 }
 
-type Rule = { category: string; mappedName: string; lagDays: number; confirmed: boolean };
+type Rule = { category: string; mappedName: string; lagDays: number; confirmed: boolean; overridden: boolean };
 
 export async function loadRules(branchId: number) {
   const db = getDb();
@@ -148,32 +219,47 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
     .where(and(eq(bankTransactions.branchId, branchId), gte(bankTransactions.txDate, from), lte(bankTransactions.txDate, addDays(to, 7))))
     .orderBy(asc(bankTransactions.txDate), asc(bankTransactions.id));
   const rules = await loadRules(branchId);
-  const ruleOf = (t: (typeof txs)[number]): Rule => {
+  /** قاعدة الجهة (بلا التوجيه اليدوي للحركة) — عليها يُبنى جدول «تثبيت الجهات». */
+  const baseRuleOf = (t: (typeof txs)[number]): Rule => {
     const r = rules.get(t.counterparty);
-    if (r) return { category: r.category, mappedName: r.mappedName, lagDays: r.lagDays, confirmed: true };
-    return { ...suggestRule(t.counterparty, t.description, t.credit > 0), confirmed: false };
+    if (r) return { category: r.category, mappedName: r.mappedName, lagDays: r.lagDays, confirmed: true, overridden: false };
+    return { ...suggestRule(t.counterparty, t.description, t.credit > 0), confirmed: false, overridden: false };
+  };
+  /** القاعدة السارية: التوجيه اليدوي للحركة يغلب قاعدة جهتها. */
+  const ruleOf = (t: (typeof txs)[number]): Rule => {
+    const r = txRule(t, rules);
+    return r?.overridden ? { ...r, confirmed: true } : baseRuleOf(t);
   };
 
   const inPeriod = txs.filter((t) => t.txDate <= to);
-  const withRule = inPeriod.map((t) => ({ ...t, rule: ruleOf(t) }));
+  const withRule = inPeriod.map((t) => ({ ...t, rule: ruleOf(t), baseRule: baseRuleOf(t) }));
 
   // الجهات: صف لكل جهة مع بندها (مثبّت أم مقترح) — منها يثبّت المالك الأسماء
   const parties = new Map<string, { counterparty: string; direction: string; count: number; total: number; rule: Rule }>();
   for (const t of withRule) {
     const key = t.counterparty;
-    const p = parties.get(key) ?? { counterparty: key, direction: t.credit > 0 ? "in" : "out", count: 0, total: 0, rule: t.rule };
+    const p = parties.get(key) ?? { counterparty: key, direction: t.credit > 0 ? "in" : "out", count: 0, total: 0, rule: t.baseRule };
     p.count++;
     p.total = round2(p.total + t.credit - t.debit);
     parties.set(key, p);
   }
 
   // البنود
-  const categories = new Map<string, { category: string; label: string; credit: number; debit: number; count: number }>();
+  type Direction = { name: string; credit: number; debit: number; count: number };
+  const categories = new Map<string, { category: string; label: string; credit: number; debit: number; count: number; directions: Map<string, Direction> }>();
   for (const t of withRule) {
-    const c = categories.get(t.rule.category) ?? { category: t.rule.category, label: BANK_CATEGORIES[t.rule.category] ?? t.rule.category, credit: 0, debit: 0, count: 0 };
+    const c = categories.get(t.rule.category) ?? { category: t.rule.category, label: BANK_CATEGORIES[t.rule.category] ?? t.rule.category, credit: 0, debit: 0, count: 0, directions: new Map<string, Direction>() };
     c.credit = round2(c.credit + t.credit);
     c.debit = round2(c.debit + t.debit);
     c.count++;
+    // التوجيه داخل البند (نوع الإيراد، اسم العهدة، نوع المصروف) — للمبيعات والموردين مطابقتهما الخاصة
+    if (t.rule.mappedName && t.rule.category !== "sales_provider" && t.rule.category !== "supplier") {
+      const d = c.directions.get(norm(t.rule.mappedName)) ?? { name: t.rule.mappedName, credit: 0, debit: 0, count: 0 };
+      d.credit = round2(d.credit + t.credit);
+      d.debit = round2(d.debit + t.debit);
+      d.count++;
+      c.directions.set(norm(t.rule.mappedName), d);
+    }
     categories.set(t.rule.category, c);
   }
 
@@ -194,11 +280,11 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
   const firstSalesDay = days.find((d) => (salesByDay.get(d)?.size ?? 0) > 0) ?? null;
 
   const providers = new Map<string, { name: string; lagDays: number; senders: Set<string> }>();
-  for (const p of parties.values()) {
-    if (p.rule.category !== "sales_provider" || !p.rule.mappedName) continue;
-    const key = norm(p.rule.mappedName);
-    const pr = providers.get(key) ?? { name: p.rule.mappedName, lagDays: p.rule.lagDays, senders: new Set<string>() };
-    pr.senders.add(p.counterparty);
+  for (const t of withRule) {
+    if (t.credit <= 0 || t.rule.category !== "sales_provider" || !t.rule.mappedName) continue;
+    const key = norm(t.rule.mappedName);
+    const pr = providers.get(key) ?? { name: t.rule.mappedName, lagDays: t.rule.lagDays, senders: new Set<string>() };
+    pr.senders.add(t.counterparty);
     providers.set(key, pr);
   }
   // طرق دفع في فوديكس بلا جهة مثبّتة في البنك تظهر أيضاً (مستحق لم يصل)
@@ -208,7 +294,7 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
 
   const allWithRule = txs.map((t) => ({ ...t, rule: ruleOf(t) }));
   const sales = [...providers.entries()].map(([key, pr]) => {
-    const deposits = allWithRule.filter((t) => t.credit > 0 && pr.senders.has(t.counterparty));
+    const deposits = allWithRule.filter((t) => t.credit > 0 && t.rule.category === "sales_provider" && norm(t.rule.mappedName) === key);
     const expectedOf = (d: string) => round2(salesByDay.get(d)?.get(key) ?? 0);
     const expected = round2(days.reduce((s, d) => s + expectedOf(d), 0));
     let rowsOut: Array<{ salesDate: string; expected: number; depositDate: string; received: number; difference: number; feeRate: number | null }> = [];
@@ -256,15 +342,15 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
     .select({ party: purchaseReceipts.supplier, total: purchaseReceipts.invoiceTotal, paid: purchaseReceipts.paidAmount, method: purchaseReceipts.paymentMethod, date: purchaseReceipts.businessDate, reference: purchaseReceipts.invoiceNumber })
     .from(purchaseReceipts)
     .where(and(eq(purchaseReceipts.branchId, branchId), ne(purchaseReceipts.paymentMethod, "cash"), gte(purchaseReceipts.businessDate, from), lte(purchaseReceipts.businessDate, to)));
-  const suppliers = new Map<string, { supplier: string; invoices: number; invoiceCount: number; paid: number; payments: number; sources: Set<string> }>();
+  const suppliers = new Map<string, { supplier: string; invoices: number; invoiceCount: number; paid: number; payments: number; unlinked: boolean; sources: Set<string> }>();
   const sup = (name: string) => {
     const key = norm(name);
-    const s = suppliers.get(key) ?? { supplier: name, invoices: 0, invoiceCount: 0, paid: 0, payments: 0, sources: new Set<string>() };
+    const s = suppliers.get(key) ?? { supplier: name, invoices: 0, invoiceCount: 0, paid: 0, payments: 0, unlinked: false, sources: new Set<string>() };
     suppliers.set(key, s);
     return s;
   };
   // سطور التفصيل: كل فاتورة وكل تحويل بتاريخه ومبلغه — للفلترة والطباعة في الشاشة
-  const purchaseLines: Array<{ supplier: string; kind: "invoice" | "payment"; date: string; reference: string; amount: number; source: string }> = [];
+  const purchaseLines: Array<{ supplier: string; kind: "invoice" | "payment"; date: string; reference: string; amount: number; source: string; unlinked?: boolean }> = [];
   for (const d of stockDocs) {
     if (!d.party) continue;
     const s = sup(d.party);
@@ -283,10 +369,13 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
   }
   for (const t of withRule) {
     if (t.debit <= 0 || t.rule.category !== "supplier") continue;
+    // اسم مطابق فارغ في قاعدة مثبّتة = «دفعة بلا فاتورة» عمداً، فلا تُعدّ خللاً
+    const unlinked = t.rule.confirmed && !t.rule.mappedName;
     const s = sup(t.rule.mappedName || t.counterparty);
     s.paid = round2(s.paid + t.debit);
     s.payments++;
-    purchaseLines.push({ supplier: s.supplier, kind: "payment", date: t.txDate, reference: t.reference || t.kind, amount: round2(t.debit), source: "تحويل بنكي" });
+    if (unlinked) s.unlinked = true;
+    purchaseLines.push({ supplier: s.supplier, kind: "payment", date: t.txDate, reference: t.reference || t.kind, amount: round2(t.debit), source: "تحويل بنكي", unlinked });
   }
   purchaseLines.sort((a, b) => b.date.localeCompare(a.date) || a.supplier.localeCompare(b.supplier, "ar"));
   const purchases = [...suppliers.values()]
@@ -295,7 +384,53 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
 
   const credits = round2(inPeriod.reduce((s, t) => s + t.credit, 0));
   const debits = round2(inPeriod.reduce((s, t) => s + t.debit, 0));
-  const supplierNames = [...new Set([...stockDocs.map((d) => d.party), ...receipts.map((r) => r.party)].filter(Boolean))].sort();
+  // أسماء الموردين كما في الفواتير (كل الفترات) — منها يختار المالك «الاسم المطابق»
+  const everDocs = await db
+    .selectDistinct({ party: foodicsStockDocs.party, supplierName: foodicsStockDocs.supplierName })
+    .from(foodicsStockDocs)
+    .where(and(eq(foodicsStockDocs.branchId, branchId), eq(foodicsStockDocs.kind, "purchase"), ne(foodicsStockDocs.state, "cancelled")));
+  const everReceipts = await db.selectDistinct({ party: purchaseReceipts.supplier }).from(purchaseReceipts).where(eq(purchaseReceipts.branchId, branchId));
+  const nameByKey = new Map<string, string>();
+  for (const n of [
+    ...stockDocs.map((d) => d.party),
+    ...receipts.map((r) => r.party),
+    ...everDocs.map((d) => (d.supplierName || d.party.split(" — أدخله ")[0]).trim()),
+    ...everReceipts.map((r) => (r.party ?? "").trim()),
+  ]) {
+    if (n && !nameByKey.has(norm(n))) nameByKey.set(norm(n), n);
+  }
+  const supplierNames = [...nameByKey.values()].sort((a, b) => a.localeCompare(b, "ar"));
+  const partyRows = [...parties.values()].map((p) => {
+    if (p.rule.category !== "supplier") return { ...p, nameFound: true, suggestedName: "" };
+    const nameFound = !p.rule.mappedName || nameByKey.has(norm(p.rule.mappedName));
+    const suggestedName = nameFound ? "" : closestName(p.counterparty, supplierNames) || closestName(p.rule.mappedName, supplierNames);
+    return { ...p, nameFound, suggestedName };
+  });
+
+  // ── العهد وسداد البطاقة الائتمانية ↔ فواتير لم تُدفع من البنك ──
+  const custodyAccounts = new Map<string, { name: string; category: string; funded: number; returned: number; count: number }>();
+  for (const t of withRule) {
+    if (t.rule.category !== "credit_card" && t.rule.category !== "custody") continue;
+    const name = t.rule.mappedName || (t.rule.category === "credit_card" ? "البطاقة الائتمانية" : t.counterparty);
+    const a = custodyAccounts.get(norm(name)) ?? { name, category: t.rule.category, funded: 0, returned: 0, count: 0 };
+    a.funded = round2(a.funded + t.debit);
+    a.returned = round2(a.returned + t.credit);
+    a.count++;
+    custodyAccounts.set(norm(name), a);
+  }
+  const unpaidSuppliers = purchases.filter((s) => s.invoiceCount > 0 && s.payments === 0).map((s) => ({ supplier: s.supplier, invoices: s.invoices, invoiceCount: s.invoiceCount }));
+  const custodyFunded = round2([...custodyAccounts.values()].reduce((a, x) => a + x.funded - x.returned, 0));
+  const unpaidTotal = round2(unpaidSuppliers.reduce((a, x) => a + x.invoices, 0));
+
+  // توجيهات سبق استعمالها لكل بند — تُقترح عند الكتابة
+  const directionNames: Record<string, string[]> = {};
+  const addDirection = (category: string, name: string) => {
+    if (!name || category === "sales_provider" || category === "supplier") return;
+    const list = (directionNames[category] ??= []);
+    if (!list.some((x) => norm(x) === norm(name))) list.push(name);
+  };
+  for (const r of rules.values()) addDirection(r.category, r.mappedName);
+  for (const t of withRule) addDirection(t.rule.category, t.rule.mappedName);
 
   return {
     from,
@@ -309,8 +444,18 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
       closingBalance: inPeriod.length ? inPeriod[inPeriod.length - 1].balance : null,
       unconfirmed: [...parties.values()].filter((p) => !p.rule.confirmed).length,
     },
-    parties: [...parties.values()].sort((a, b) => Number(a.rule.confirmed) - Number(b.rule.confirmed) || Math.abs(b.total) - Math.abs(a.total)),
-    categories: [...categories.values()].sort((a, b) => b.credit + b.debit - (a.credit + a.debit)),
+    parties: partyRows.sort((a, b) => Number(a.rule.confirmed) - Number(b.rule.confirmed) || Math.abs(b.total) - Math.abs(a.total)),
+    categories: [...categories.values()]
+      .map((c) => ({ ...c, directions: [...c.directions.values()].sort((a, b) => b.credit + b.debit - (a.credit + a.debit)) }))
+      .sort((a, b) => b.credit + b.debit - (a.credit + a.debit)),
+    custody: {
+      accounts: [...custodyAccounts.values()].sort((a, b) => b.funded - a.funded),
+      funded: custodyFunded,
+      unpaidSuppliers,
+      unpaidTotal,
+      difference: round2(custodyFunded - unpaidTotal),
+    },
+    directionNames,
     sales: sales.sort((a, b) => b.expected + b.received - (a.expected + a.received)),
     purchases,
     purchaseLines,
@@ -328,6 +473,7 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
       categoryLabel: BANK_CATEGORIES[t.rule.category] ?? t.rule.category,
       mappedName: t.rule.mappedName,
       confirmed: t.rule.confirmed,
+      overridden: t.rule.overridden,
       description: t.description,
     })),
   };
@@ -351,6 +497,21 @@ export async function saveRules(
     saved++;
   }
   return saved;
+}
+
+/**
+ * توجيه حركة واحدة لبند/اسم غير قاعدة جهتها (category = null يعيدها لقاعدة الجهة).
+ * يعيد false إن لم تكن الحركة لهذا الفرع.
+ */
+export async function setTransactionDirection(branchId: number, id: number, category: string | null, name: string) {
+  if (category !== null && !(category in BANK_CATEGORIES)) return false;
+  const db = getDb();
+  const rows = await db
+    .update(bankTransactions)
+    .set({ overrideCategory: category, overrideName: category === null ? null : name })
+    .where(and(eq(bankTransactions.branchId, branchId), eq(bankTransactions.id, id)))
+    .returning({ id: bankTransactions.id });
+  return rows.length > 0;
 }
 
 export async function deleteTransactions(branchId: number, from: string, to: string) {
