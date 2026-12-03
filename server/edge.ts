@@ -179,6 +179,9 @@ export async function edgeConfig(branch: BranchRow) {
       queueSeconds: control.queueSeconds,
     },
     hours: { open: limits.openTime, close: limits.closeTime },
+    // كل الكاميرات الفعّالة بأرقام قنواتها: الجهاز يفتح معاينة أي قناة رقمية منها ولو لم
+    // تُعرَّف في config.json — فتكفي إضافة الكاميرا في «سِجل» دون لمس الجهاز.
+    previewCameras: cameras.map(agentKey),
     cameras: cameras
       .map((camera) => ({
         // الجهاز يعرف الكاميرا برقم قناتها عنده، لا بترتيب عرضها في «سِجل»
