@@ -10,7 +10,7 @@
  */
 
 /** رقم نسخة القشرة — يُرفع مع كل تحديث للواجهة (يُطابق APP_VERSION في api.js). */
-const VERSION = "v59";
+const VERSION = "v60";
 const CACHE = `restaurant-hr-shell-${VERSION}`;
 const OFFLINE_FALLBACK = "/app/index.html";
 
@@ -53,6 +53,7 @@ const SHELL = [
   "/app/admin/surveillance.js",
   "/app/admin/foodics.js",
   "/app/admin/control.js",
+  "/app/admin/discounts.js",
   "/app/admin/live.js",
   "/app/admin/finance-home.js",
   "/app/admin/documents.js",

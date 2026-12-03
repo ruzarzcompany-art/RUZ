@@ -77,11 +77,12 @@ import {
   touchEdge,
   zonesForBranch,
 } from "../edge.js";
+import { evidenceFrames, evidenceJobs, ingestEvidence, listEvidence, retryEvidence } from "../evidence.js";
 import { PERMISSIONS, requireModuleLevel, requirePermission } from "../rbac.js";
 import { syncIfDirty } from "../quietSync.js";
 import { isoDateInZone, safeTimeZone } from "../time.js";
 import { asBool, asDateOnly, asEnum, asId, asNumber, asString } from "../validate.js";
-import { ALERT_TYPES, LABELS, alertFramePayload, loadBranch, webhookAuthorized } from "./surveillance.js";
+import { ALERT_TYPES, LABELS, alertFramePayload, dayRange, loadBranch, webhookAuthorized } from "./surveillance.js";
 
 export const controlRouter = Router();
 
@@ -183,8 +184,19 @@ controlRouter.put("/control/settings", ...canManage, async (req: AuthedRequest, 
   const briefTime = (asString(body.briefTime, 5) ?? current.briefTime).trim();
   if (briefTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(briefTime)) return bad(res, "وقت التقرير بصيغة HH:MM أو فارغ لإيقافه");
 
+  const evidenceCameras = [
+    ...new Set(
+      (asString(body.evidenceCameras, 100) ?? current.evidenceCameras)
+        .split(/[,،\s]+/)
+        .map((part) => part.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (evidenceCameras.length > 4) return bad(res, "كاميرات لقطات فواتير الخصم: 4 على الأكثر");
+
   const set = {
     enabled: asBool(body.enabled) ?? current.enabled,
+    evidenceCameras: evidenceCameras.join(","),
     staffAckMinutes,
     orderStaffAckMinutes,
     managerAckMinutes,
@@ -573,6 +585,39 @@ controlRouter.delete("/control/zones/:id", ...canManage, async (req: AuthedReque
   res.json({ ok: true, message: "حُذفت المنطقة." });
 });
 
+/* ── شيت «فواتير الخصم» ───────────────────────────────────────── */
+
+controlRouter.get("/control/discount-invoices", ...canRead, async (req: AuthedRequest, res: Response) => {
+  const branch = await loadBranch(branchIdOf(req, req.query.branchId));
+  if (!branch) return bad(res, "اختر الفرع");
+  const tz = safeTimeZone(branch.timezone);
+  const from = asDateOnly(req.query.from) ?? isoDateInZone(new Date(), tz);
+  const to = asDateOnly(req.query.to) ?? from;
+  if (to < from) return bad(res, "تاريخ النهاية قبل تاريخ البداية");
+  const start = dayRange(from, branch.timezone).start;
+  const end = dayRange(to, branch.timezone).end;
+  const settings = await controlSettingsFor(branch.id);
+  res.json({ ok: true, from, to, cameras: settings.evidenceCameras, ...(await listEvidence(branch.id, start, end)) });
+});
+
+controlRouter.get("/control/discount-invoices/:id/frames", ...canRead, async (req: AuthedRequest, res: Response) => {
+  const branch = await loadBranch(branchIdOf(req, req.query.branchId));
+  const id = asId(req.params.id);
+  if (!branch || id === null) return bad(res, "الفاتورة غير معروفة");
+  res.setHeader("Cache-Control", "private, max-age=300");
+  res.json({ ok: true, frames: await evidenceFrames(branch.id, id) });
+});
+
+controlRouter.post("/control/discount-invoices/:id/retry", ...canManage, async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const branch = await loadBranch(asId(body.branchId));
+  const id = asId(req.params.id);
+  if (!branch || id === null) return bad(res, "الفاتورة غير معروفة");
+  const error = await retryEvidence(branch.id, id);
+  if (error) return bad(res, error);
+  res.json({ ok: true, message: "أُعيد طلب اللقطات — تصل خلال دقائق إن كان جهاز التحليل يعمل." });
+});
+
 /* ── جهاز التحليل داخل المطعم ────────────────────────────────── */
 
 async function edgeBranch(req: Request, res: Response, code: unknown) {
@@ -607,12 +652,15 @@ controlRouter.post("/control/edge/events", async (req: Request, res: Response) =
   const results = [];
   for (const event of events) {
     try {
-      results.push(await ingestEdgeEvent(branch, (event ?? {}) as Record<string, unknown>));
+      const raw = (event ?? {}) as Record<string, unknown>;
+      results.push(raw.type === "evidence" ? await ingestEvidence(branch, raw) : await ingestEdgeEvent(branch, raw));
     } catch (error) {
       results.push({ ok: false, type: String((event as { type?: unknown })?.type ?? ""), error: error instanceof Error ? error.message : String(error) });
     }
   }
-  res.json({ ok: true, results, live: await liveRequested(branch.id) });
+  // مهام لقطات «فواتير الخصم» تُسلَّم للجهاز مع ردّ نبضه (الجهاز القديم يتجاهلها)
+  const jobs = body.evidence === true ? await evidenceJobs(branch.id).catch(() => []) : [];
+  res.json({ ok: true, results, live: await liveRequested(branch.id), evidenceJobs: jobs });
 });
 
 controlRouter.post("/control/edge/outbox", async (req: Request, res: Response) => {

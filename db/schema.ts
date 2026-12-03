@@ -1519,6 +1519,12 @@ export const surveillanceCameras = pgTable(
       .references(() => branches.id, { onDelete: "cascade" }),
     /** رقم الكاميرا كما في جهاز التسجيل (مثال: CAM-03) */
     cameraNumber: text("camera_number").notNull(),
+    /**
+     * رقم الكاميرا عند جهاز التحليل داخل المطعم (مفتاحها في config.json = قناتها في
+     * جهاز التسجيل). فارغ = نفس `cameraNumber`. يفصل ترتيب العرض الذي يختاره المالك
+     * عن رقم القناة، فيُعاد ترقيم الكاميرات بلا لمس الجهاز.
+     */
+    agentNumber: text("agent_number").notNull().default(""),
     name: text().notNull().default(""),
     /** dining | kitchen | cashier | warehouse | fridge | back_door | entrance | delivery | outdoor */
     zone: text().notNull().default("dining"),
@@ -1724,6 +1730,53 @@ export const surveillancePosEvents = pgTable(
   (table) => [index("surveillance_pos_events_branch_time_idx").on(table.branchId, table.occurredAt)],
 );
 
+/**
+ * surveillance_evidence — «فواتير الخصم»: لكل فاتورة عليها خصم في فوديكس صفّ
+ * واحد برقم الفاتورة ورقم الطلب والكاشير، ولقطات من الكاميرات المحدّدة تُؤخذ من
+ * **تسجيل** جهاز التسجيل عند وقت الفاتورة نفسه — فلا يضرّ تأخر وصول الفاتورة من
+ * فوديكس. يطلبها الخادم من جهاز التحليل داخل المطعم مع نبضه الدوري.
+ */
+export const surveillanceEvidence = pgTable(
+  "surveillance_evidence",
+  {
+    id: serial().primaryKey(),
+    branchId: integer("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    /** discount (المجال مفتوح لأنواع أخرى لاحقاً) */
+    kind: text().notNull().default("discount"),
+    posEventId: integer("pos_event_id").references(() => surveillancePosEvents.id, {
+      onDelete: "cascade",
+    }),
+    /** مرجع الفاتورة في فوديكس */
+    invoiceRef: text("invoice_ref").notNull().default(""),
+    /** رقم الطلب اليومي */
+    orderNumber: text("order_number").notNull().default(""),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    cashierEmployeeId: integer("cashier_employee_id").references(() => employees.id, {
+      onDelete: "set null",
+    }),
+    cashierName: text("cashier_name").notNull().default(""),
+    amount: money("amount"),
+    total: money("total"),
+    /** أرقام الكاميرات المطلوبة (كما في «سِجل») مفصولة بفواصل */
+    cameraNumbers: text("camera_numbers").notNull().default(""),
+    /** pending | done | failed */
+    status: text().notNull().default("pending"),
+    attempts: integer().notNull().default(0),
+    lastTriedAt: timestamp("last_tried_at", { withTimezone: true }),
+    error: text().notNull().default(""),
+    frameIds: integer("frame_ids").array().notNull().default(sql`'{}'::integer[]`),
+    doneAt: timestamp("done_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("surveillance_evidence_pos_event_idx").on(table.posEventId),
+    index("surveillance_evidence_branch_time_idx").on(table.branchId, table.occurredAt),
+    index("surveillance_evidence_branch_status_idx").on(table.branchId, table.status),
+  ],
+);
+
 /** surveillance_waste — الهدر المرصود: الكمية والسبب والمحطة. */
 export const surveillanceWaste = pgTable(
   "surveillance_waste",
@@ -1894,6 +1947,8 @@ export const foodicsOrders = pgTable(
       .references(() => branches.id, { onDelete: "cascade" }),
     foodicsId: text("foodics_id").notNull(),
     reference: text().notNull().default(""),
+    /** رقم الطلب اليومي كما يظهر على تذكرة فوديكس (غير مرجع الفاتورة) */
+    orderNumber: text("order_number").notNull().default(""),
     businessDate: date("business_date"),
     /** dine_in | takeaway | delivery | drive_thru */
     channel: text().notNull().default("dine_in"),
@@ -2171,6 +2226,8 @@ export const controlSettings = pgTable("control_settings", {
   waEdgeState: text("wa_edge_state").notNull().default(""),
   /** شاشة المراقبة المباشرة مفتوحة حتى هذا الوقت — يطلب من جهاز المطعم تحديثاً سريعاً */
   liveUntil: timestamp("live_until", { withTimezone: true }),
+  /** كاميرات لقطات «فواتير الخصم» — أرقامها كما في «سِجل» مفصولة بفواصل؛ فارغ = إيقاف */
+  evidenceCameras: text("evidence_cameras").notNull().default("2,4,6"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

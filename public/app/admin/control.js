@@ -96,6 +96,7 @@ function renderSettings() {
   el("ct-queue-sec").value = s.queueSeconds;
   el("ct-table-wait").value = s.tableWaitMinutes;
   el("ct-table-clear").value = s.tableClearMinutes;
+  el("ct-evidence-cams").value = s.evidenceCameras ?? "";
   el("ct-stars").value = s.reviewMaxStars;
   el("ct-tables").value = s.tableCount;
   el("ct-brief-time").value = s.briefTime;
@@ -315,6 +316,7 @@ async function saveSettings(event) {
         queueSeconds: Number(el("ct-queue-sec").value),
         tableWaitMinutes: Number(el("ct-table-wait").value),
         tableClearMinutes: Number(el("ct-table-clear").value),
+        evidenceCameras: el("ct-evidence-cams").value,
         reviewMaxStars: Number(el("ct-stars").value),
         tableCount: Number(el("ct-tables").value),
         briefTime: el("ct-brief-time").value,
@@ -445,7 +447,7 @@ function renderEdge() {
   } else if (edge.online) {
     box.append(chip("جهاز التحليل متصل", "badge--ok"));
     for (const camera of edge.status?.cameras ?? []) {
-      box.append(chip(`${camera.number}: ${camera.ok ? "بث يعمل" : "لا بث"}`, camera.ok ? "badge--ok" : "badge--disputed"));
+      box.append(chip(`قناة ${camera.number}: ${camera.ok ? "بث يعمل" : "لا بث"}`, camera.ok ? "badge--ok" : "badge--disputed"));
     }
   } else {
     box.append(chip(`جهاز التحليل منقطع منذ ${formatDateTime(edge.lastSeenAt)}`, "badge--disputed"));

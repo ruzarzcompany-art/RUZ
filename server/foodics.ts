@@ -39,6 +39,7 @@ import {
   surveillanceWaste,
 } from "../db/schema.js";
 import { decryptString, encryptString } from "./crypto.js";
+import { queueEvidence } from "./evidence.js";
 import {
   createAlert,
   dayRange,
@@ -290,6 +291,7 @@ async function orderValues(o: Json, branch: BranchRow, nameCache: Map<string, nu
   const creatorName = String(pick(o, "creator.name", "closer.name", "cashier.name") ?? "");
   const cashierId = await employeeByName(creatorName, nameCache);
   const reference = String(pick(o, "reference", "number", "check_number") ?? foodicsId);
+  const orderNumber = String(pick(o, "number", "check_number") ?? "");
   const total = round2(num(pick(o, "total_price", "total", "subtotal_price")));
   const discount = round2(num(pick(o, "discount_amount", "total_discount", "discount")));
   const channel = CHANNEL_OF[num(o.type)] ?? "dine_in";
@@ -297,6 +299,7 @@ async function orderValues(o: Json, branch: BranchRow, nameCache: Map<string, nu
     branchId: branch.id,
     foodicsId,
     reference,
+    orderNumber,
     businessDate: (pick(o, "business_date") as string | undefined)?.slice(0, 10) ?? null,
     channel,
     status,
@@ -312,7 +315,7 @@ async function orderValues(o: Json, branch: BranchRow, nameCache: Map<string, nu
     cashierEmployeeId: cashierId,
     syncedAt: new Date(),
   };
-  return { values, items, foodicsId, state, openedAt, closedAt, kitchenDoneAt, creatorName, cashierId, reference, total, discount, channel };
+  return { values, items, foodicsId, state, openedAt, closedAt, kitchenDoneAt, creatorName, cashierId, reference, orderNumber, total, discount, channel };
 }
 
 async function syncOrders(branch: BranchRow, foodicsBranchId: string, since: Date, stats: SyncStats, deadline: number) {
@@ -336,7 +339,7 @@ async function syncOrders(branch: BranchRow, foodicsBranchId: string, since: Dat
     }
     const parsed = await orderValues(o, branch, nameCache);
     if (!parsed) continue;
-    const { values, items, foodicsId, state, openedAt, closedAt, kitchenDoneAt, creatorName, cashierId, reference, total, discount, channel } = parsed;
+    const { values, items, foodicsId, state, openedAt, closedAt, kitchenDoneAt, creatorName, cashierId, reference, orderNumber, total, discount, channel } = parsed;
     const updatedAt = when(o.updated_at);
     if (updatedAt) stats.resumeFrom = updatedAt;
     await db
@@ -378,6 +381,19 @@ async function syncOrders(branch: BranchRow, foodicsBranchId: string, since: Dat
       );
       stats.posEvents++;
       stats.alerts.push(...result.alerts);
+      // فاتورة عليها خصم ← صف في شيت «فواتير الخصم» وطلب لقطات من تسجيل الكاميرات عند وقتها
+      if (event.eventType === "discount") {
+        await queueEvidence(branch, {
+          posEventId: result.event.id,
+          invoiceRef: reference,
+          orderNumber,
+          occurredAt: at,
+          cashierEmployeeId: cashierId ?? null,
+          cashierName: creatorName,
+          amount: event.amount,
+          total,
+        }).catch((error) => console.error("[foodics] تعذّر تسجيل فاتورة الخصم للّقطات:", error instanceof Error ? error.message : error));
+      }
     }
 
     // ── توقيت التجهيز (تأخير الزبائن): فقط إن أرسلت فوديكس وقت انتهاء المطبخ ──
@@ -1054,6 +1070,7 @@ export async function backfillOrders(
           target: [foodicsOrders.branchId, foodicsOrders.foodicsId],
           set: {
             reference: sql`excluded.reference`,
+            orderNumber: sql`excluded.order_number`,
             businessDate: sql`excluded.business_date`,
             channel: sql`excluded.channel`,
             status: sql`excluded.status`,

@@ -537,3 +537,67 @@ class FrameHistory:
         picked = [(at, frame) for at, frame in self.items if min_age <= now - at <= max_age]
         return picked[-count:] if count > 0 else []
 
+
+# ── لقطات من تسجيل جهاز التسجيل (فواتير الخصم) ───────────────────────
+
+
+def playback_stamp(epoch: float, utc_offset_seconds: int, mode: str = "local") -> str:
+    """وقت البداية بصيغة Hikvision: «YYYYMMDDTHHMMSSZ».
+
+    أغلب أجهزة Hikvision تقرأ هذا الوقت بتوقيت الجهاز المحلي رغم حرف Z (mode=local).
+    وإن ظهر في اللقطات فرق بقدر المنطقة الزمنية فاضبط ``nvr.playbackTime`` على ``utc``.
+    """
+    import time as _time
+
+    shifted = epoch + (utc_offset_seconds if mode != "utc" else 0)
+    return _time.strftime("%Y%m%dT%H%M%SZ", _time.gmtime(shifted))
+
+
+def playback_url(nvr: dict, channel: int, stamp: str, auth: str = "") -> str:
+    """رابط تشغيل تسجيل قناة (البث الرئيسي المسجَّل) من لحظة معيّنة."""
+    return f"rtsp://{auth}{nvr['host']}:{int(nvr.get('port', 554))}/Streaming/tracks/{int(channel)}01?starttime={stamp}"
+
+
+def channel_for(cameras: dict, number: str):
+    """قناة الكاميرا من config.json برقمها كما يرسله الخادم («12» أو «CAM-12»)."""
+
+    def short(value) -> str:
+        digits = "".join(ch for ch in str(value) if ch.isdigit())
+        return str(int(digits)) if digits else str(value)
+
+    if number in cameras:
+        return cameras[number]
+    for key, channel in cameras.items():
+        if short(key) == short(number):
+            return channel
+    return None
+
+
+class EvidenceQueue:
+    """مهام اللقطات الواردة من الخادم — كل مهمة تُنفَّذ مرة واحدة ولو تكرر وصولها."""
+
+    def __init__(self, remember: int = 500):
+        self.pending: deque = deque()
+        self.seen: deque = deque(maxlen=remember)
+
+    def offer(self, jobs) -> int:
+        added = 0
+        for job in jobs or []:
+            job_id = job.get("id") if isinstance(job, dict) else None
+            if job_id is None or job_id in self.seen:
+                continue
+            self.seen.append(job_id)
+            self.pending.append(job)
+            added += 1
+        return added
+
+    def take(self):
+        return self.pending.popleft() if self.pending else None
+
+    def forget(self, job_id) -> None:
+        """أخفقت المهمة كلياً: يُسمح للخادم بإعادتها لاحقاً."""
+        try:
+            self.seen.remove(job_id)
+        except ValueError:
+            pass
+

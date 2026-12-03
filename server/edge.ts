@@ -33,6 +33,7 @@ import {
 } from "../db/schema.js";
 import { controlSettingsFor, footfallStats, patchControlSettings, tableStats } from "./control.js";
 import { createAlert, dayRange, settingsFor, type BranchRow } from "./routes/surveillance.js";
+import { agentKey, cameraForAgentNumber } from "./evidence.js";
 import { safeTimeZone } from "./time.js";
 import { VISION_MODEL, analysePreviewIfDue, isOffHours, latestImageKey, saveImage } from "./vision.js";
 
@@ -84,6 +85,7 @@ export async function zonesForBranch(branchId: number) {
       .select({
         id: surveillanceCameras.id,
         cameraNumber: surveillanceCameras.cameraNumber,
+        agentNumber: surveillanceCameras.agentNumber,
         name: surveillanceCameras.name,
         zone: surveillanceCameras.zone,
       })
@@ -179,7 +181,8 @@ export async function edgeConfig(branch: BranchRow) {
     hours: { open: limits.openTime, close: limits.closeTime },
     cameras: cameras
       .map((camera) => ({
-        cameraNumber: camera.cameraNumber,
+        // الجهاز يعرف الكاميرا برقم قناتها عنده، لا بترتيب عرضها في «سِجل»
+        cameraNumber: agentKey(camera),
         zones: zones.filter((z) => z.cameraId === camera.id && z.isActive).map(({ id, kind, label, points }) => ({ id, kind, label, points })),
       }))
       .filter((camera) => camera.zones.length > 0),
@@ -615,10 +618,10 @@ export async function savePreview(branch: BranchRow, cameraNumber: string, image
   const image = decodeImage(imageValue);
   if (!image) return false;
   const db = getDb();
-  const [camera] = await db
-    .select()
-    .from(surveillanceCameras)
-    .where(and(eq(surveillanceCameras.branchId, branch.id), eq(surveillanceCameras.cameraNumber, cameraNumber)));
+  const camera = cameraForAgentNumber(
+    await db.select().from(surveillanceCameras).where(eq(surveillanceCameras.branchId, branch.id)),
+    cameraNumber,
+  );
   if (!camera) return false;
   await saveImage(latestImageKey(camera.id), image, "image/jpeg");
   // لقطة وصلت = الكاميرا تعمل: يُمسح خطأ «لم تصل لقطات» القديم وعدّاد الإخفاق، وإلا

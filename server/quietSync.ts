@@ -21,6 +21,7 @@ import {
 } from "../db/schema.js";
 import { controlSettingsFor } from "./control.js";
 import { edgeConfig } from "./edge.js";
+import { agentKey } from "./evidence.js";
 import {
   bumpAwake,
   loadQuietConfig,
@@ -51,7 +52,11 @@ export async function buildQuietConfig(): Promise<QuietConfig> {
     const [control, cameras, config] = await Promise.all([
       controlSettingsFor(branch.id),
       db
-        .select({ id: surveillanceCameras.id, cameraNumber: surveillanceCameras.cameraNumber })
+        .select({
+          id: surveillanceCameras.id,
+          cameraNumber: surveillanceCameras.cameraNumber,
+          agentNumber: surveillanceCameras.agentNumber,
+        })
         .from(surveillanceCameras)
         .where(eq(surveillanceCameras.branchId, branch.id)),
       edgeConfig(branch),
@@ -65,7 +70,8 @@ export async function buildQuietConfig(): Promise<QuietConfig> {
       briefTime: control.briefTime,
       edgeConfig: config,
       cameras: Object.fromEntries(
-        cameras.map((camera) => [camera.cameraNumber, { id: camera.id, latestKey: latestImageKey(camera.id) }]),
+        // المفتاح هو رقم الكاميرا عند جهاز التحليل (ما يرسله مع لقطة المعاينة)
+        cameras.map((camera) => [agentKey(camera), { id: camera.id, latestKey: latestImageKey(camera.id) }]),
       ),
     });
   }
