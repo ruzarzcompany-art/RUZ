@@ -190,10 +190,19 @@ export async function ingestEvidence(
         .where(and(eq(surveillanceEvidence.id, jobId), eq(surveillanceEvidence.branchId, branch.id)))
     : [];
   if (!row) return { ok: false, type, error: "المهمة غير معروفة" };
-  if (row.status === "done") return { ok: true, type, saved: 0 };
+  // الجهاز يرسل لقطات كل كاميرا في طلب مستقل: المهمة «done» بعد أول طلب تبقى تقبل بقية
+  // الكاميرات حتى يكتمل العدد. اللقطة المكرّرة (نفس الكاميرا والوقت) تُهمل.
+  if (row.frameIds.length >= MAX_SHOTS) return { ok: true, type, saved: 0 };
+  const existing = row.frameIds.length
+    ? await db
+        .select({ cameraId: surveillanceFrames.cameraId, capturedAt: surveillanceFrames.capturedAt })
+        .from(surveillanceFrames)
+        .where(inArray(surveillanceFrames.id, row.frameIds))
+    : [];
+  const seen = new Set(existing.map((frame) => `${frame.cameraId}:${frame.capturedAt.getTime()}`));
 
   const cameras = await db.select().from(surveillanceCameras).where(eq(surveillanceCameras.branchId, branch.id));
-  const shots = Array.isArray(raw.shots) ? raw.shots.slice(0, MAX_SHOTS) : [];
+  const shots = Array.isArray(raw.shots) ? raw.shots.slice(0, MAX_SHOTS - row.frameIds.length) : [];
   const wanted = new Set(parseCameraList(row.cameraNumbers));
   const frameIds: number[] = [];
   for (const item of shots) {
@@ -205,6 +214,9 @@ export async function ingestEvidence(
     if (!camera || !image || !wanted.has(camera.cameraNumber)) continue;
     const at = new Date(typeof shot.at === "string" || typeof shot.at === "number" ? shot.at : row.occurredAt);
     const capturedAt = Number.isNaN(at.getTime()) ? row.occurredAt : at;
+    const key = `${camera.id}:${capturedAt.getTime()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const live = shot.live === true;
     const caption = `كاميرا ${camera.cameraNumber}${camera.name ? ` — ${camera.name.replace(/^كاميرا\s*\d+\s*[—-]\s*/, "")}` : ""}${live ? " (بث مباشر — لا تسجيل عند وقت الفاتورة)" : ""}`;
     const [frame] = await db
@@ -227,6 +239,7 @@ export async function ingestEvidence(
 
   const error = String(raw.error ?? "").slice(0, 300);
   if (frameIds.length === 0) {
+    if (row.status === "done") return { ok: true, type, saved: 0 };
     // بلا لقطات: تبقى معلّقة لتُعاد المحاولة (حتى الحد الأقصى) ويُحفظ سبب الإخفاق
     await db
       .update(surveillanceEvidence)
@@ -236,7 +249,7 @@ export async function ingestEvidence(
   }
   await db
     .update(surveillanceEvidence)
-    .set({ status: "done", frameIds: [...row.frameIds, ...frameIds], doneAt: new Date(), error })
+    .set({ status: "done", frameIds: [...row.frameIds, ...frameIds], doneAt: row.doneAt ?? new Date(), error: error || row.error })
     .where(eq(surveillanceEvidence.id, row.id));
   return { ok: true, type, saved: frameIds.length };
 }
