@@ -9,6 +9,7 @@
     "db:generate": "drizzle-kit generate",
     "typecheck": "tsc --noEmit",
     "test:finance": "node --experimental-strip-types tools/finance-selftest.ts",
+    "test:evidence": "esbuild tools/evidence-selftest.ts --bundle --platform=node --format=esm --log-level=error --alias:@netlify/blobs=./tools/stubs/blobs.ts --banner:js=\"import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);\" | NETLIFY_DB_DRIVER=server node --input-type=module",
     "test:night-sleep": "esbuild tools/night-sleep-selftest.ts --bundle --platform=node --format=esm --log-level=error | node --input-type=module"
   },
   "repository": {

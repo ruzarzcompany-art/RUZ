@@ -21,7 +21,7 @@
 
 import { timingSafeEqual } from "node:crypto";
 import { Router, type Request, type Response } from "express";
-import { and, asc, desc, eq, gte, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, ne, not, notInArray, or, sql } from "drizzle-orm";
 import { getDb } from "../../db/index.js";
 import {
   attendanceLogs,
@@ -381,6 +381,7 @@ const CUSTOMER_TYPES = [
 const ROLES = ["gm", "warehouse", "camera"] as const;
 const CONFIDENCE = ["high", "medium", "low"] as const;
 const ALERT_STATUSES = ["open", "needs_review", "confirmed", "dismissed"] as const;
+const ALERT_CATEGORIES = ["important", "staff", "other"] as const;
 const REVIEW_DECISIONS = ["confirmed", "dismissed", "needs_review"] as const;
 const ZONES = [
   "dining",
@@ -1551,6 +1552,8 @@ function cameraFields(body: Record<string, unknown>, before?: CameraRecord) {
   const snapshotUrl = asString(body.snapshotUrl, 500) ?? before?.snapshotUrl ?? "";
   return {
     name: asString(body.name, 150) ?? "",
+    // رقم الكاميرا عند جهاز التحليل (قناة جهاز التسجيل) — فارغ = نفس رقمها في «سِجل»
+    agentNumber: (asString(body.agentNumber, 20) ?? before?.agentNumber ?? "").trim(),
     zone: asEnum(body.zone, ZONES),
     location: asString(body.location, 300) ?? "",
     blindSpots: asString(body.blindSpots, 1000) ?? "",
@@ -1774,6 +1777,13 @@ surveillanceRouter.get("/surveillance/alerts", ...canRead, async (req: AuthedReq
   if (employeeFilter) filters.push(sql`${employeeFilter} = any(${surveillanceAlerts.employeeIds})`);
   const cameraFilter = asId(req.query.cameraId);
   if (cameraFilter) filters.push(eq(surveillanceAlerts.cameraId, cameraFilter));
+  // التصنيف: مهمة (اشتباه أو فوري) / مخالفات الموظفين / تشغيلية (الباقي)
+  const category = asEnum(req.query.category, ALERT_CATEGORIES);
+  const important = or(eq(surveillanceAlerts.isSuspicion, true), eq(surveillanceAlerts.isUrgent, true))!;
+  const staffTypes = [...STAFF_VIOLATION_TYPES];
+  if (category === "important") filters.push(important);
+  if (category === "staff") filters.push(and(not(important), inArray(surveillanceAlerts.alertType, staffTypes))!);
+  if (category === "other") filters.push(and(not(important), notInArray(surveillanceAlerts.alertType, staffTypes))!);
 
   const db = getDb();
   const reviewer = employees;

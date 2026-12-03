@@ -2433,6 +2433,7 @@
           <div class="tabs" role="tablist">
             <button class="tab is-active" type="button" data-sv="live">المراقبة المباشرة</button>
             <button class="tab" type="button" data-sv="alerts">التنبيهات</button>
+            <button class="tab" type="button" data-sv="discounts">فواتير الخصم</button>
             <button class="tab" type="button" data-sv="cameras">الكاميرات والمناطق</button>
             <button class="tab" type="button" data-sv="people">المستلمون والتصعيد</button>
             <button class="tab" type="button" data-sv="foodics">الرقابة الثلاثية</button>
@@ -2489,6 +2490,15 @@
               <option value="open">مفتوح</option>
               <option value="confirmed">مؤكَّد بعد المراجعة</option>
               <option value="dismissed">مستبعد بعد المراجعة</option>
+            </select>
+          </label>
+          <label class="field field--sm">
+            <span class="field__label">التصنيف</span>
+            <select id="sv-alerts-category">
+              <option value="">الكل</option>
+              <option value="important">المخالفات المهمة (اشتباه أو فوري)</option>
+              <option value="staff">مخالفات الموظفين</option>
+              <option value="other">تشغيلية (خدمة وكاميرات)</option>
             </select>
           </label>
           <label class="field field--sm">
@@ -2568,6 +2578,61 @@
       </section>
 
       <!-- الطلبات وأحداث الكاشير -->
+      <section class="card" data-sv-section="discounts" hidden>
+        <h3 class="card__title card__title--sm">فواتير الخصم</h3>
+        <p class="hint">
+          كل فاتورة عليها خصم في فوديكس تُسجَّل هنا برقمها ورقم الطلب واسم الكاشير، ومعها لقطات الكاميرات المحدّدة
+          مأخوذة من تسجيل جهاز التسجيل عند وقت الفاتورة نفسه — فلا يؤثر تأخر وصول الفاتورة من فوديكس. الكاميرات
+          تُحدَّد من «المستلمون والتصعيد».
+        </p>
+        <div class="filters">
+          <label class="field field--sm">
+            <span class="field__label">من</span>
+            <input id="dinv-from" type="date" />
+          </label>
+          <label class="field field--sm">
+            <span class="field__label">إلى</span>
+            <input id="dinv-to" type="date" />
+          </label>
+          <button id="dinv-refresh" class="btn btn--ghost btn--sm" type="button">تحديث</button>
+        </div>
+        <p id="dinv-summary" class="hint"></p>
+        <p id="dinv-result" class="alert" hidden></p>
+        <div class="table-wrap">
+          <table class="table" id="dinv-table">
+            <thead>
+              <tr>
+                <th>التاريخ والوقت</th>
+                <th>رقم الفاتورة</th>
+                <th>رقم الطلب</th>
+                <th>الكاشير</th>
+                <th>مبلغ الخصم</th>
+                <th>إجمالي الفاتورة</th>
+                <th>اللقطات</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p id="dinv-empty" class="hint" hidden>لا توجد فواتير خصم في هذه الفترة.</p>
+        <div id="dinv-cashiers-wrap" hidden>
+          <h3 class="card__title card__title--sm">الخصومات حسب الكاشير</h3>
+          <div class="table-wrap">
+            <table class="table" id="dinv-cashiers">
+              <thead>
+                <tr>
+                  <th>الكاشير</th>
+                  <th>عدد الفواتير</th>
+                  <th>مجموع الخصم</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <section class="card" data-sv-section="orders" hidden>
         <h3 class="card__title card__title--sm">توقيت الطلبات (من فودكس إلى التسليم)</h3>
         <p class="hint">
@@ -2780,6 +2845,10 @@
           <label class="field field--sm">
             <span class="field__label">رقم الكاميرا</span>
             <input id="sv-camera-number" type="text" required placeholder="CAM-01" />
+          </label>
+          <label class="field field--sm">
+            <span class="field__label">قناة جهاز التسجيل (إن اختلفت عن الرقم)</span>
+            <input id="sv-camera-agent" type="text" inputmode="numeric" maxlength="20" placeholder="مثال: 12" />
           </label>
           <label class="field field--sm">
             <span class="field__label">الاسم</span>
@@ -3009,6 +3078,10 @@
             <label class="field field--sm">
               <span class="field__label">مهلة تنظيف الطاولة بعد المغادرة (دقيقة)</span>
               <input id="ct-table-clear" type="number" min="1" max="60" step="1" />
+            </label>
+            <label class="field field--sm">
+              <span class="field__label">كاميرات لقطات فواتير الخصم (أرقامها بفواصل)</span>
+              <input id="ct-evidence-cams" type="text" inputmode="numeric" maxlength="40" placeholder="2,4,6" />
             </label>
             <label class="field field--sm">
               <span class="field__label">تنبيه تقييم قوقل عند (نجوم أو أقل)</span>

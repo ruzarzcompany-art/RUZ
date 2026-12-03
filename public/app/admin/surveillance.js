@@ -22,6 +22,7 @@ import {
 } from "../api.js";
 import { refreshFoodicsOrders, refreshFoodicsTab } from "./foodics.js";
 import { refreshControlTab } from "./control.js";
+import { refreshDiscounts } from "./discounts.js";
 import { refreshLiveTab, stopLive } from "./live.js";
 import { enhanceTables } from "./table-tools.js";
 
@@ -261,6 +262,7 @@ async function refreshAlerts() {
     to: el("sv-alerts-to").value || el("sv-alerts-from").value || day(),
   });
   if (el("sv-alerts-status").value) params.set("status", el("sv-alerts-status").value);
+  if (el("sv-alerts-category").value) params.set("category", el("sv-alerts-category").value);
   if (el("sv-alerts-role").value) params.set("role", el("sv-alerts-role").value);
   if (el("sv-alerts-urgent").value) params.set("urgent", "1");
   if (el("sv-alerts-type").value) params.set("type", el("sv-alerts-type").value);
@@ -622,7 +624,9 @@ function renderCameras() {
 
     body.append(
       row([
-        camera.cameraNumber,
+        camera.agentNumber && camera.agentNumber !== camera.cameraNumber
+          ? `${camera.cameraNumber} (قناة ${camera.agentNumber})`
+          : camera.cameraNumber,
         camera.name || "—",
         [L.zones?.[camera.zone] ?? camera.zone, camera.location].filter(Boolean).join(" — "),
         status,
@@ -665,6 +669,7 @@ async function checkCamera(camera, status, node) {
 function editCamera(camera) {
   state.editingCameraId = camera.id;
   el("sv-camera-number").value = camera.cameraNumber;
+  el("sv-camera-agent").value = camera.agentNumber ?? "";
   el("sv-camera-name").value = camera.name;
   el("sv-camera-zone").value = camera.zone;
   el("sv-camera-location").value = camera.location;
@@ -698,6 +703,7 @@ async function submitCamera(event) {
   const body = {
     branchId: branchId(),
     cameraNumber: el("sv-camera-number").value,
+    agentNumber: el("sv-camera-agent").value.trim(),
     name: el("sv-camera-name").value,
     zone: el("sv-camera-zone").value,
     location: el("sv-camera-location").value,
@@ -872,6 +878,18 @@ function shotStrip(alertId, title, known) {
     frames.forEach((frame, index) => strip.append(shotFigure(frame, index, frames.length, title)));
   });
   return { strip, done };
+}
+
+/** يعرض شريط صور جاهزاً (لقطات فاتورة خصم) في عارض الصور نفسه. */
+function showShotStrip(title, frames) {
+  el("sv-frame-title").textContent = `${title} — ${frames.length} صورة`;
+  el("sv-frame-img").hidden = true;
+  el("sv-frame-text").textContent = "";
+  const strip = el("sv-frame-strip");
+  strip.textContent = "";
+  frames.forEach((frame, index) => strip.append(shotFigure(frame, index, frames.length, title)));
+  el("sv-frame-viewer").hidden = false;
+  el("sv-frame-viewer").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function showEvidence(alertId, title) {
@@ -1304,6 +1322,7 @@ async function removeRecord(kind, id, after) {
 const TAB_LOADERS = {
   live: () => refreshLiveTab(branchId()),
   alerts: refreshAlerts,
+  discounts: () => refreshDiscounts(branchId(), day(), { canManage: state.access.canManage, showShots: showShotStrip }),
   orders: refreshOrders,
   waste: refreshWaste,
   cameras: async () => renderCameras(),
@@ -1410,6 +1429,7 @@ function wire() {
     "sv-alerts-from",
     "sv-alerts-to",
     "sv-alerts-status",
+    "sv-alerts-category",
     "sv-alerts-role",
     "sv-alerts-urgent",
     "sv-alerts-type",

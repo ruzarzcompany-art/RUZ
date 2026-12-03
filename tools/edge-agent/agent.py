@@ -38,15 +38,19 @@ import cv2  # noqa: E402
 
 from logic import (  # noqa: E402
     DoorCounter,
+    EvidenceQueue,
     FrameHistory,
     TableConfig,
     TableTracker,
     assign_to_tables,
     bounds,
+    channel_for,
     count_in_polygon,
     expand_polygon,
     intrusion_tracker,
     is_off_hours,
+    playback_stamp,
+    playback_url,
     queue_tracker,
 )
 
@@ -61,6 +65,9 @@ LIVE_HEARTBEAT_SECONDS = 4  # حين تكون شاشة المراقبة المب
 LIVE_PREVIEW_SECONDS = 8
 LIVE_HOLD_SECONDS = 40
 FOOTFALL_SECONDS = 300
+EVIDENCE_POLL_SECONDS = 60  # سؤال الخادم عن لقطات «فواتير الخصم» المطلوبة
+EVIDENCE_OPEN_TIMEOUT_MS = 10_000
+EVIDENCE_SETTLE_FRAMES = 6  # إطارات تُقرأ قبل اعتماد اللقطة (أول الإطارات قد تكون مشوّهة)
 
 
 # ── الخادم ───────────────────────────────────────────────────────────
@@ -92,8 +99,11 @@ class Server:
     def config(self) -> dict:
         return self._request("GET", f"/control/edge/config?branchCode={urllib.parse.quote(self.branch_code)}")
 
-    def events(self, events: list[dict], status: dict | None) -> dict:
-        return self._request("POST", "/control/edge/events", {"branchCode": self.branch_code, "events": events, "status": status})
+    def events(self, events: list[dict], status: dict | None, evidence: bool = False) -> dict:
+        body = {"branchCode": self.branch_code, "events": events, "status": status}
+        if evidence:
+            body["evidence"] = True  # يطلب مهام لقطات «فواتير الخصم» المعلّقة
+        return self._request("POST", "/control/edge/events", body)
 
     def preview(self, camera_number: str, image_b64: str) -> dict:
         return self._request("POST", "/control/edge/preview", {"branchCode": self.branch_code, "cameraNumber": camera_number, "image": image_b64})
@@ -162,6 +172,40 @@ def rtsp_url(nvr: dict, channel: int | str) -> str:
     auth = f"{user}:{password}@" if user else ""
     stream = int(nvr.get("stream", 2))  # 1 = رئيسي، 2 = فرعي (أخف وكافٍ للكشف)
     return f"rtsp://{auth}{nvr['host']}:{int(nvr.get('port', 554))}/Streaming/Channels/{int(channel)}0{stream}"
+
+
+def recorded_frame(nvr: dict, channel, epoch: float, utc_offset_seconds: int):
+    """إطار من **تسجيل** القناة عند لحظة معيّنة (لا من البث المباشر). None إن لم يوجد تسجيل."""
+    if isinstance(channel, str) and not channel.strip().isdigit():
+        return None  # قناة معرّفة برابط كامل: لا يُعرف مسار تسجيلها
+    user = urllib.parse.quote(str(nvr.get("username", "")), safe="")
+    password = urllib.parse.quote(str(nvr.get("password", "")), safe="")
+    auth = f"{user}:{password}@" if user else ""
+    # يبدأ التشغيل قبل اللحظة بثانيتين ليصل إطار مفتاحي قبلها
+    stamp = playback_stamp(epoch - 2, utc_offset_seconds, str(nvr.get("playbackTime", "local")))
+    capture = cv2.VideoCapture(
+        playback_url(nvr, int(channel), stamp, auth),
+        cv2.CAP_FFMPEG,
+        [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, EVIDENCE_OPEN_TIMEOUT_MS, cv2.CAP_PROP_READ_TIMEOUT_MSEC, EVIDENCE_OPEN_TIMEOUT_MS],
+    )
+    frame = None
+    try:
+        if not capture.isOpened():
+            return None
+        deadline = time.time() + 12
+        good = 0
+        while good < EVIDENCE_SETTLE_FRAMES and time.time() < deadline:
+            ok, candidate = capture.read()
+            if not ok or candidate is None:
+                if good:
+                    break
+                time.sleep(0.05)
+                continue
+            frame = candidate
+            good += 1
+    finally:
+        capture.release()
+    return frame
 
 
 # ── الكاشف ───────────────────────────────────────────────────────────
@@ -348,6 +392,8 @@ class Agent:
         self.hour_key = ""
         self.started = time.time()
         self.live_until = 0.0
+        self.evidence = EvidenceQueue()
+        self.evidence_asked = 0.0
 
     # الإعدادات من الخادم
     def refresh(self) -> bool:
@@ -390,7 +436,7 @@ class Agent:
 
     def status(self) -> dict:
         return {
-            "version": 2,
+            "version": 3,
             "uptimeMinutes": int((time.time() - self.started) / 60),
             "fps": self.fps,
             "cameras": [{"number": number, "ok": camera.ok} for number, camera in sorted(self.cameras.items())],
@@ -404,6 +450,73 @@ class Agent:
     def note_reply(self, reply: dict) -> None:
         if reply.get("live"):
             self.live_until = time.time() + LIVE_HOLD_SECONDS
+        added = self.evidence.offer(reply.get("evidenceJobs"))
+        if added:
+            log.info("وصلت %d مهمة لقطات لفواتير خصم", added)
+
+    def utc_offset(self, epoch: float) -> int:
+        zone = ZoneInfo(self.remote.get("branch", {}).get("timezone", "Asia/Riyadh"))
+        offset = datetime.fromtimestamp(epoch, zone).utcoffset()
+        return int(offset.total_seconds()) if offset else 0
+
+    def capture_evidence(self, job: dict) -> dict:
+        """لقطات فاتورة خصم من تسجيل الكاميرات المطلوبة عند وقت الفاتورة."""
+        nvr = self.config.get("nvr", {})
+        at = datetime.fromisoformat(str(job["at"]).replace("Z", "+00:00")).timestamp()
+        shots, problems = [], []
+        for number in job.get("cameras", []):
+            channel = channel_for(self.config.get("cameras", {}), str(number))
+            if channel is None and str(number).isdigit():
+                channel = int(number)  # الخادم يرسل رقم القناة نفسه: تكفي ولو لم تُعرَّف في config.json
+            if channel is None:
+                problems.append(f"الكاميرا {number} غير معرّفة في config.json")
+                continue
+            taken = 0
+            for offset in job.get("offsets", [0]):
+                moment = at + float(offset)
+                try:
+                    frame = recorded_frame(nvr, channel, moment, self.utc_offset(moment))
+                except Exception as error:
+                    frame = None
+                    log.warning("تعذّر فتح تسجيل الكاميرا %s: %s", number, error)
+                if frame is None:
+                    continue
+                image = encode_jpeg(frame, 1600, 82)
+                if image:
+                    shots.append({"cameraNumber": str(number), "image": image, "at": iso(moment)})
+                    taken += 1
+            if taken == 0:
+                problems.append(f"لا تسجيل للكاميرا {number} عند وقت الفاتورة")
+        return {"type": "evidence", "jobId": job["id"], "shots": shots, "error": "؛ ".join(problems)}
+
+    def evidence_worker(self) -> None:
+        """خيط مستقل: لا يؤخّر التحليل المباشر ولا إرسال التنبيهات."""
+        while True:
+            job = self.evidence.take()
+            if job is None:
+                time.sleep(2)
+                continue
+            try:
+                event = self.capture_evidence(job)
+                # اللقطات تُرسل كاميرا كاميرا حتى لا يكبر الطلب الواحد
+                by_camera: dict[str, list] = {}
+                for shot in event["shots"]:
+                    by_camera.setdefault(shot["cameraNumber"], []).append(shot)
+                batches = list(by_camera.values()) or [[]]
+                saved = 0
+                for index, batch in enumerate(batches):
+                    part = {**event, "shots": batch, "error": event["error"] if index == len(batches) - 1 else ""}
+                    reply = self.server.events([part], None)
+                    result = (reply.get("results") or [{}])[0]
+                    if not reply.get("ok") or not result.get("ok"):
+                        raise RuntimeError(result.get("error") or reply.get("error") or "رفض الخادم اللقطات")
+                    saved += int(result.get("saved") or 0)
+                log.info("فاتورة خصم (مهمة %s): حُفظت %d لقطة%s", job.get("id"), saved, f" — {event['error']}" if event["error"] else "")
+                if saved == 0:
+                    self.evidence.forget(job.get("id"))
+            except Exception as error:
+                log.warning("تعذّرت لقطات فاتورة الخصم (مهمة %s): %s", job.get("id"), error)
+                self.evidence.forget(job.get("id"))
 
     def enqueue(self, number: str, event: dict) -> None:
         try:
@@ -422,7 +535,10 @@ class Agent:
             if event is None:
                 if time.time() - last_beat >= (LIVE_HEARTBEAT_SECONDS if self.is_live() else HEARTBEAT_SECONDS):
                     try:
-                        self.note_reply(self.server.events([], self.status()))
+                        ask = time.time() - self.evidence_asked >= EVIDENCE_POLL_SECONDS
+                        if ask:
+                            self.evidence_asked = time.time()
+                        self.note_reply(self.server.events([], self.status(), evidence=ask))
                         last_beat = time.time()
                     except Exception as error:
                         log.warning("تعذّر إرسال النبض: %s", error)
@@ -470,6 +586,7 @@ class Agent:
         while not self.refresh():
             time.sleep(15)
         threading.Thread(target=self.sender, daemon=True, name="sender").start()
+        threading.Thread(target=self.evidence_worker, daemon=True, name="evidence").start()
         log.info("بدأ التحليل: %d كاميرا (%d منها عليها مناطق)، %.1f إطار/ث", len(self.cameras), len(self.states), self.fps)
         last_refresh = time.time()
         last_preview: dict[str, float] = {}
@@ -561,6 +678,19 @@ class Agent:
                     if sent.get("ok"):
                         break
             print(f"✓ الكاميرا {number}: {frame.shape[1]}×{frame.shape[0]}، {people} شخص في اللقطة، المعاينة {'رُفعت' if sent.get('ok') else 'لم تُرفع'}")
+        # لقطات «فواتير الخصم» تُؤخذ من التسجيل: يُجرَّب تسجيل أول كاميرا قبل 3 دقائق
+        first = next(iter(self.config.get("cameras", {}).items()), None)
+        if first:
+            self.remote = remote if remote.get("ok") else {}
+            moment = time.time() - 180
+            recorded = recorded_frame(self.config.get("nvr", {}), first[1], moment, self.utc_offset(moment))
+            if recorded is None:
+                print(f"✗ التسجيل: تعذّر فتح تسجيل الكاميرا {first[0]} قبل 3 دقائق — لقطات فواتير الخصم لن تعمل (راجع أن القناة تسجّل)")
+                problems += 1
+            else:
+                out = HERE / "evidence-test.jpg"
+                cv2.imwrite(str(out), recorded)
+                print(f"✓ التسجيل: لقطة من تسجيل الكاميرا {first[0]} قبل 3 دقائق حُفظت في {out.name} — طابق الوقت المكتوب عليها")
         return 1 if problems else 0
 
 

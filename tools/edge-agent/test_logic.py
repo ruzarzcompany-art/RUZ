@@ -2,13 +2,17 @@
 
 from logic import (
     DoorCounter,
+    EvidenceQueue,
     FrameHistory,
     TableConfig,
     TableTracker,
     assign_to_tables,
+    channel_for,
     expand_polygon,
     intrusion_tracker,
     is_off_hours,
+    playback_stamp,
+    playback_url,
     point_in_polygon,
     queue_tracker,
 )
@@ -242,6 +246,38 @@ def test_frame_history_keeps_spaced_earlier_frames():
     # الإطارات القديمة جداً لا تُرفق (انقطع البث ثم عاد)
     assert history.earlier(now + 120) == []
     assert FrameHistory().earlier(5.0) == []
+
+
+def test_playback_stamp_and_url():
+    # 2026-12-03 10:10:04 UTC = 13:10:04 بتوقيت الرياض (+3)
+    epoch = 1796292604.0
+    assert playback_stamp(epoch, 3 * 3600) == "20261203T131004Z"
+    assert playback_stamp(epoch, 3 * 3600, "utc") == "20261203T101004Z"
+    # قبل منتصف الليل بتوقيت UTC = اليوم التالي محلياً
+    assert playback_stamp(1796335200.0, 3 * 3600) == "20261204T010000Z"
+    url = playback_url({"host": "192.168.8.210"}, 12, "20261203T131004Z", "u:p@")
+    assert url == "rtsp://u:p@192.168.8.210:554/Streaming/tracks/1201?starttime=20261203T131004Z"
+    assert playback_url({"host": "h", "port": 8554}, 2, "S").startswith("rtsp://h:8554/Streaming/tracks/201?")
+
+
+def test_channel_for():
+    cameras = {"CAM-02": 2, "12": 12, "6": "rtsp://custom"}
+    assert channel_for(cameras, "12") == 12
+    assert channel_for(cameras, "2") == 2
+    assert channel_for(cameras, "CAM-06") == "rtsp://custom"
+    assert channel_for(cameras, "9") is None
+
+
+def test_evidence_queue_runs_each_job_once():
+    jobs = EvidenceQueue()
+    assert jobs.offer([{"id": 1}, {"id": 2}, {"bad": True}, None]) == 2
+    assert jobs.offer([{"id": 1}, {"id": 3}]) == 1  # 1 وصلت من قبل
+    assert [jobs.take()["id"], jobs.take()["id"], jobs.take()["id"]] == [1, 2, 3]
+    assert jobs.take() is None
+    assert jobs.offer([{"id": 2}]) == 0
+    jobs.forget(2)  # أخفقت كلياً ← تُقبل إن أعادها الخادم
+    assert jobs.offer([{"id": 2}]) == 1
+    assert jobs.offer(None) == 0
 
 
 if __name__ == "__main__":
