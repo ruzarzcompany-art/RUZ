@@ -31,8 +31,8 @@ const MAX_ATTEMPTS = 5;
 const MAX_JOBS_PER_BEAT = 2;
 const MAX_SHOTS = 8;
 const MAX_IMAGE_BYTES = 1_500_000;
-/** لقطتان لكل كاميرا: قبل إقفال الفاتورة بثوانٍ (لحظة إدخال الخصم) ولحظة الإقفال. */
-export const EVIDENCE_OFFSETS_SECONDS = [-12, 0];
+/** لقطة واحدة لكل كاميرا عند وقت الفاتورة نفسه — ثلاث كاميرات = ثلاث صور في اللحظة ذاتها. */
+export const EVIDENCE_OFFSETS_SECONDS = [0];
 
 /** الرقم الذي يعرف به جهاز التحليل الكاميرا (قناتها في جهاز التسجيل). */
 export function agentKey(camera: { cameraNumber: string; agentNumber?: string | null }): string {
