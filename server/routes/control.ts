@@ -77,7 +77,7 @@ import {
   touchEdge,
   zonesForBranch,
 } from "../edge.js";
-import { evidenceFrames, evidenceJobs, ingestEvidence, listEvidence, retryEvidence } from "../evidence.js";
+import { backfillEvidence, evidenceFrames, evidenceJobs, ingestEvidence, listEvidence, retryEvidence } from "../evidence.js";
 import { PERMISSIONS, requireModuleLevel, requirePermission } from "../rbac.js";
 import { syncIfDirty } from "../quietSync.js";
 import { isoDateInZone, safeTimeZone } from "../time.js";
@@ -606,6 +606,41 @@ controlRouter.get("/control/discount-invoices/:id/frames", ...canRead, async (re
   if (!branch || id === null) return bad(res, "الفاتورة غير معروفة");
   res.setHeader("Cache-Control", "private, max-age=300");
   res.json({ ok: true, frames: await evidenceFrames(branch.id, id) });
+});
+
+/** يرجع إلى تسجيل الكاميرات ويسحب لقطات فواتير الخصم السابقة في الفترة. */
+controlRouter.post("/control/discount-invoices/backfill", ...canManage, async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const branch = await loadBranch(asId(body.branchId));
+  if (!branch) return bad(res, "اختر الفرع");
+  const tz = safeTimeZone(branch.timezone);
+  const from = asDateOnly(body.from) ?? isoDateInZone(new Date(), tz);
+  const to = asDateOnly(body.to) ?? from;
+  if (to < from) return bad(res, "تاريخ النهاية قبل تاريخ البداية");
+  const start = dayRange(from, branch.timezone).start;
+  const end = dayRange(to, branch.timezone).end;
+  if (end.getTime() - start.getTime() > 32 * 24 * 3600_000) return bad(res, "اختر فترة لا تزيد على شهر");
+  const result = await backfillEvidence(branch, start, end);
+  if ("error" in result) return bad(res, result.error ?? "تعذّر الطلب");
+  const asked = result.added + result.requeued;
+  await recordAudit({
+    actorEmployeeId: req.employee!.id,
+    action: "control.evidence_backfill",
+    entityType: "branch",
+    entityId: branch.id,
+    after: { from, to, ...result },
+    ipAddress: clientIp(req),
+  });
+  res.json({
+    ok: true,
+    ...result,
+    message:
+      asked === 0
+        ? result.total === 0
+          ? "لا توجد فواتير خصم في هذه الفترة."
+          : "كل فواتير الخصم في هذه الفترة لقطاتها مكتملة."
+        : `طُلبت لقطات ${asked} فاتورة من تسجيل الكاميرات — تصل تباعاً (نحو فاتورتين في الدقيقة).${result.capped ? " الفترة فيها أكثر من 300 فاتورة: كرّر الطلب بعد اكتمال هذه." : ""}`,
+  });
 });
 
 controlRouter.post("/control/discount-invoices/:id/retry", ...canManage, async (req: AuthedRequest, res: Response) => {

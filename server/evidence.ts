@@ -16,7 +16,14 @@
 
 import { and, asc, desc, eq, gte, inArray, lt, or, isNull, sql } from "drizzle-orm";
 import { getDb } from "../db/index.js";
-import { employees, surveillanceCameras, surveillanceEvidence, surveillanceFrames } from "../db/schema.js";
+import {
+  employees,
+  foodicsOrders,
+  surveillanceCameras,
+  surveillanceEvidence,
+  surveillanceFrames,
+  surveillancePosEvents,
+} from "../db/schema.js";
 import { controlSettingsFor } from "./control.js";
 import type { BranchRow } from "./routes/surveillance.js";
 import { loadImage, saveImage } from "./vision.js";
@@ -132,7 +139,8 @@ export async function evidenceJobs(branchId: number): Promise<EvidenceJob[]> {
   const byNumber = new Map(cameras.map((camera) => [camera.cameraNumber, camera]));
   const jobs: EvidenceJob[] = [];
   for (const row of pending) {
-    const expired = now.getTime() - row.occurredAt.getTime() > EVIDENCE_MAX_AGE_MS;
+    // العمر يُحسب من وقت طلب اللقطات لا من وقت الفاتورة: فواتير سابقة تُسحب لقطاتها بطلب المالك
+    const expired = now.getTime() - row.createdAt.getTime() > EVIDENCE_MAX_AGE_MS;
     if (expired || row.attempts >= MAX_ATTEMPTS) {
       await db
         .update(surveillanceEvidence)
@@ -359,9 +367,102 @@ export async function retryEvidence(branchId: number, evidenceId: number): Promi
   if (cameras.length === 0) return "حدّد كاميرات لقطات فواتير الخصم أولاً من «المستلمون والتصعيد»";
   await db
     .update(surveillanceEvidence)
-    .set({ status: "pending", attempts: 0, lastTriedAt: null, error: "", cameraNumbers: cameras.join(","), occurredAt: row.occurredAt })
+    .set({ status: "pending", attempts: 0, lastTriedAt: null, error: "", cameraNumbers: cameras.join(","), createdAt: new Date() })
     .where(eq(surveillanceEvidence.id, row.id));
   return null;
+}
+
+/** أقصى عدد فواتير تُطلب لقطاتها في سحب واحد (الجهاز ينجز نحو فاتورتين في الدقيقة). */
+const BACKFILL_MAX = 300;
+
+/**
+ * سحب لقطات فواتير خصم سابقة: يرجع إلى تسجيل جهاز التسجيل عند وقت صدور كل فاتورة في
+ * الفترة. يشمل الفواتير التي سبقت تشغيل الميزة (لا صف لها)، والتي أخفقت لقطاتها، والتي
+ * تنقصها كاميرات. ينجح ما دام تسجيل ذلك الوقت محفوظاً في جهاز التسجيل.
+ */
+export async function backfillEvidence(branch: BranchRow, start: Date, end: Date) {
+  const db = getDb();
+  const settings = await controlSettingsFor(branch.id);
+  const cameras = parseCameraList(settings.evidenceCameras);
+  if (cameras.length === 0) return { error: "حدّد كاميرات لقطات فواتير الخصم أولاً من «المستلمون والتصعيد»" };
+
+  const events = await db
+    .select({ event: surveillancePosEvents, evidence: surveillanceEvidence })
+    .from(surveillancePosEvents)
+    .leftJoin(surveillanceEvidence, eq(surveillanceEvidence.posEventId, surveillancePosEvents.id))
+    .where(
+      and(
+        eq(surveillancePosEvents.branchId, branch.id),
+        eq(surveillancePosEvents.eventType, "discount"),
+        eq(surveillancePosEvents.source, "foodics"),
+        gte(surveillancePosEvents.occurredAt, start),
+        lt(surveillancePosEvents.occurredAt, end),
+      ),
+    )
+    .orderBy(desc(surveillancePosEvents.occurredAt))
+    .limit(BACKFILL_MAX);
+
+  const refs = [...new Set(events.map(({ event }) => event.orderRef).filter(Boolean))];
+  const orders = refs.length
+    ? await db
+        .select({ reference: foodicsOrders.reference, orderNumber: foodicsOrders.orderNumber, total: foodicsOrders.total })
+        .from(foodicsOrders)
+        .where(and(eq(foodicsOrders.branchId, branch.id), inArray(foodicsOrders.reference, refs)))
+    : [];
+  const orderByRef = new Map(orders.map((order) => [order.reference, order]));
+
+  let added = 0;
+  let requeued = 0;
+  let complete = 0;
+  const now = new Date();
+  for (const { event, evidence } of events) {
+    if (!evidence) {
+      const order = orderByRef.get(event.orderRef);
+      const inserted = await db
+        .insert(surveillanceEvidence)
+        .values({
+          branchId: branch.id,
+          kind: "discount",
+          posEventId: event.id,
+          invoiceRef: event.orderRef,
+          orderNumber: order?.orderNumber ?? "",
+          occurredAt: event.occurredAt,
+          cashierEmployeeId: event.cashierEmployeeId,
+          cashierName: event.cashierName,
+          amount: event.amount,
+          total: order?.total ?? 0,
+          cameraNumbers: cameras.join(","),
+          status: "pending",
+        })
+        .onConflictDoNothing({ target: surveillanceEvidence.posEventId })
+        .returning({ id: surveillanceEvidence.id });
+      added += inserted.length;
+      continue;
+    }
+    // فاتورة لها صف: تُعاد إن أخفقت أو نقصتها كاميرات (لقطاتها المحفوظة تبقى والمكرّر يُهمل)
+    const covered = evidence.frameIds.length
+      ? new Set(
+          (
+            await db
+              .select({ cameraNumber: surveillanceCameras.cameraNumber })
+              .from(surveillanceFrames)
+              .innerJoin(surveillanceCameras, eq(surveillanceCameras.id, surveillanceFrames.cameraId))
+              .where(inArray(surveillanceFrames.id, evidence.frameIds))
+          ).map((frame) => frame.cameraNumber),
+        )
+      : new Set<string>();
+    const missing = cameras.filter((number) => !covered.has(number));
+    if (missing.length === 0 || evidence.status === "pending") {
+      complete += missing.length === 0 ? 1 : 0;
+      continue;
+    }
+    await db
+      .update(surveillanceEvidence)
+      .set({ status: "pending", attempts: 0, lastTriedAt: null, error: "", cameraNumbers: cameras.join(","), createdAt: now })
+      .where(eq(surveillanceEvidence.id, evidence.id));
+    requeued += 1;
+  }
+  return { added, requeued, complete, total: events.length, capped: events.length >= BACKFILL_MAX };
 }
 
 /** عدد المهام المعلّقة — يُعرض في حالة الجهاز. */
