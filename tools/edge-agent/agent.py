@@ -46,6 +46,7 @@ from logic import (  # noqa: E402
     bounds,
     channel_for,
     count_in_polygon,
+    extra_channels,
     expand_polygon,
     intrusion_tracker,
     is_off_hours,
@@ -422,7 +423,8 @@ class Agent:
         for number in [n for n in self.states if n not in zoned]:
             self.states.pop(number, None)
         # كل كاميرا في config.json تُفتح ولو بلا مناطق: ترفع لقطة معاينة لتُرسم عليها المناطق من «سِجل».
-        for number, channel in channels.items():
+        # وكاميرات أضيفت في «سِجل» بعد التركيب (قناتها = رقمها) تُفتح معاينتها بلا تعديل config.json
+        for number, channel in {**extra_channels(channels, remote.get("previewCameras")), **channels}.items():
             if number not in self.cameras:
                 self.cameras[number] = Camera(number, rtsp_url(self.config.get("nvr", {}), channel))
                 self.cameras[number].start()
@@ -436,7 +438,7 @@ class Agent:
 
     def status(self) -> dict:
         return {
-            "version": 3,
+            "version": 4,
             "uptimeMinutes": int((time.time() - self.started) / 60),
             "fps": self.fps,
             "cameras": [{"number": number, "ok": camera.ok} for number, camera in sorted(self.cameras.items())],

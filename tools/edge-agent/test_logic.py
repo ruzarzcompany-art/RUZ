@@ -9,6 +9,7 @@ from logic import (
     assign_to_tables,
     channel_for,
     expand_polygon,
+    extra_channels,
     intrusion_tracker,
     is_off_hours,
     playback_stamp,
@@ -266,6 +267,14 @@ def test_channel_for():
     assert channel_for(cameras, "2") == 2
     assert channel_for(cameras, "CAM-06") == "rtsp://custom"
     assert channel_for(cameras, "9") is None
+
+
+def test_extra_channels_only_adds_unknown_numeric_cameras():
+    cameras = {"1": 1, "CAM-02": 2, "front": 7}
+    # 1 و2 معرّفتان، 7 قناتها مستعملة باسم آخر، «lobby» ليست رقماً
+    assert extra_channels(cameras, ["1", "2", "7", "12", "14", "lobby", " 16 "]) == {"12": 12, "14": 14, "16": 16}
+    assert extra_channels(cameras, None) == {}
+    assert extra_channels({}, ["3"]) == {"3": 3}
 
 
 def test_evidence_queue_runs_each_job_once():

@@ -573,6 +573,18 @@ def channel_for(cameras: dict, number: str):
     return None
 
 
+def extra_channels(cameras: dict, wanted) -> dict:
+    """قنوات يطلب الخادم معاينتها وليست في config.json: رقم الكاميرا الرقمي هو رقم قناتها."""
+    known = {str(value) for value in cameras.values()}
+    extra = {}
+    for number in wanted or []:
+        number = str(number).strip()
+        if not number.isdigit() or channel_for(cameras, number) is not None or number in known:
+            continue
+        extra[number] = int(number)
+    return extra
+
+
 class EvidenceQueue:
     """مهام اللقطات الواردة من الخادم — كل مهمة تُنفَّذ مرة واحدة ولو تكرر وصولها."""
 
