@@ -94,6 +94,20 @@ async function load() {
   el("dinv-cashiers-wrap").hidden = res.cashiers.length === 0;
 }
 
+/** يرجع إلى تسجيل الكاميرات لفواتير الفترة المختارة التي بلا لقطات أو تنقصها كاميرات. */
+async function backfill(node) {
+  const from = el("dinv-from").value || todayIso();
+  const to = el("dinv-to").value || from;
+  node.disabled = true;
+  const res = await api("/control/discount-invoices/backfill", {
+    method: "POST",
+    body: { branchId: Number(context.branchId), from, to },
+  });
+  node.disabled = false;
+  await load();
+  setAlert(el("dinv-result"), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
+}
+
 let wired = false;
 
 export async function refreshDiscounts(branchId, day, options) {
@@ -102,6 +116,7 @@ export async function refreshDiscounts(branchId, day, options) {
     wired = true;
     for (const id of ["dinv-from", "dinv-to"]) el(id).addEventListener("change", load);
     el("dinv-refresh").addEventListener("click", load);
+    el("dinv-backfill").addEventListener("click", () => backfill(el("dinv-backfill")));
   }
   if (!el("dinv-from").value) el("dinv-from").value = day;
   if (!el("dinv-to").value) el("dinv-to").value = day;

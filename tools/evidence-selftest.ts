@@ -13,6 +13,7 @@ import { patchControlSettings } from "../server/control.js";
 import { edgeConfig, savePreview } from "../server/edge.js";
 import {
   agentKey,
+  backfillEvidence,
   cameraForAgentNumber,
   evidenceFrames,
   evidenceJobs,
@@ -122,6 +123,39 @@ const [oldPos] = await db
 await queueEvidence(branch, { ...input, posEventId: oldPos.id, invoiceRef: "INV-OLD", occurredAt: old });
 const [oldRow] = await db.select().from(surveillanceEvidence).where(eq(surveillanceEvidence.posEventId, oldPos.id));
 assert.equal(oldRow.status, "failed");
+
+// سحب لقطات فواتير سابقة: فاتورة بلا صف تُضاف، والفاشلة والناقصة كاميراتٍ تُعاد، والمكتملة تُترك
+const past = new Date(Date.now() - 5 * 24 * 3600_000);
+const [pastPos] = await db
+  .insert(surveillancePosEvents)
+  .values({ branchId: branch.id, eventType: "discount", occurredAt: past, cashierName: "كاشير سابق", amount: 9, orderRef: "INV-PAST", source: "foodics" })
+  .returning();
+const window = { start: new Date(past.getTime() - 3600_000), end: new Date(past.getTime() + 3600_000) };
+const first = await backfillEvidence(branch, window.start, window.end);
+assert.ok(!("error" in first));
+assert.deepEqual([first.added, first.requeued, first.total], [1, 0, 1]);
+const pastJob = (await evidenceJobs(branch.id)).find((j) => j.at === past.toISOString());
+assert.ok(pastJob, "فاتورة قبل 5 أيام تُسلَّم للجهاز بعد طلب السحب");
+// وصلت كاميرا واحدة فقط ← السحب التالي يعيد طلبها للكاميرات الناقصة
+await ingestEvidence(branch, { jobId: pastJob.id, shots: [{ cameraNumber: "2", image: jpeg, at: past.toISOString() }] });
+const again = await backfillEvidence(branch, window.start, window.end);
+assert.ok(!("error" in again));
+assert.deepEqual([again.added, again.requeued, again.complete], [0, 1, 0]);
+await db.update(surveillanceEvidence).set({ lastTriedAt: null }).where(eq(surveillanceEvidence.id, pastJob.id));
+assert.ok((await evidenceJobs(branch.id)).some((j) => j.id === pastJob.id));
+const rest = await ingestEvidence(branch, {
+  jobId: pastJob.id,
+  shots: [
+    { cameraNumber: "2", image: jpeg, at: past.toISOString() },
+    { cameraNumber: "12", image: jpeg, at: past.toISOString() },
+    { cameraNumber: "6", image: jpeg, at: past.toISOString() },
+  ],
+});
+assert.equal(rest.saved, 2, "تُضاف الكاميرتان الناقصتان ولا تتكرر لقطة الكاشير");
+const doneNow = await backfillEvidence(branch, window.start, window.end);
+assert.ok(!("error" in doneNow));
+assert.deepEqual([doneNow.added, doneNow.requeued, doneNow.complete], [0, 0, 1]);
+void pastPos;
 
 // لقطة المعاينة من الجهاز برقم القناة تصل الكاميرا الصحيحة
 const [cam4] = await db.select().from(surveillanceCameras).where(eq(surveillanceCameras.agentNumber, "12"));
