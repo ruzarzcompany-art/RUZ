@@ -24,7 +24,7 @@ CREATE TABLE "surveillance_evidence" (
 );
 --> statement-breakpoint
 ALTER TABLE "surveillance_evidence" ADD CONSTRAINT "surveillance_evidence_branch_id_branches_id_fkey" FOREIGN KEY ("branch_id") REFERENCES "branches"("id") ON DELETE CASCADE;--> statement-breakpoint
-ALTER TABLE "surveillance_evidence" ADD CONSTRAINT "surveillance_evidence_pos_event_id_surveillance_pos_events_id_fkey" FOREIGN KEY ("pos_event_id") REFERENCES "surveillance_pos_events"("id") ON DELETE CASCADE;--> statement-breakpoint
+ALTER TABLE "surveillance_evidence" ADD CONSTRAINT "surveillance_evidence_pos_event_id_fkey" FOREIGN KEY ("pos_event_id") REFERENCES "surveillance_pos_events"("id") ON DELETE CASCADE;--> statement-breakpoint
 ALTER TABLE "surveillance_evidence" ADD CONSTRAINT "surveillance_evidence_cashier_employee_id_employees_id_fkey" FOREIGN KEY ("cashier_employee_id") REFERENCES "employees"("id") ON DELETE SET NULL;--> statement-breakpoint
 CREATE UNIQUE INDEX "surveillance_evidence_pos_event_idx" ON "surveillance_evidence" ("pos_event_id");--> statement-breakpoint
 CREATE INDEX "surveillance_evidence_branch_time_idx" ON "surveillance_evidence" ("branch_id","occurred_at");--> statement-breakpoint
@@ -34,6 +34,15 @@ CREATE INDEX "surveillance_evidence_branch_status_idx" ON "surveillance_evidence
 -- الخطوة الأولى تحفظ القناة لكل كاميرات الفرع (رقمها الحالي = قناتها).
 UPDATE "surveillance_cameras" SET "agent_number" = "camera_number"
 WHERE "agent_number" = '' AND "branch_id" IN (SELECT "id" FROM "branches" WHERE "code" = 'BR-001');--> statement-breakpoint
+-- قنوات المطبخ 12 و14 و16 موصولة بجهاز التسجيل لكنها لم تكن مسجّلة في «سِجل»: تُضاف
+-- (بلا كشف آلي) لتدخل في الترتيب وتُؤخذ منها لقطات فواتير الخصم.
+INSERT INTO "surveillance_cameras" ("branch_id", "camera_number", "agent_number", "zone")
+SELECT b."id", v.n, v.n, 'kitchen'
+FROM "branches" b CROSS JOIN (VALUES ('12'), ('14'), ('16')) AS v(n)
+WHERE b."code" = 'BR-001'
+  AND NOT EXISTS (
+    SELECT 1 FROM "surveillance_cameras" c WHERE c."branch_id" = b."id" AND c."camera_number" = v.n
+  );--> statement-breakpoint
 -- رقم مؤقت حتى لا يتصادم الفهرس الفريد أثناء إعادة الترقيم
 UPDATE "surveillance_cameras" SET "camera_number" = 'tmp-' || "camera_number"
 WHERE "agent_number" IN ('4','5','7','9','10','11','12','13','14','15','16')

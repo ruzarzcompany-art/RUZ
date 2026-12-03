@@ -466,6 +466,8 @@ class Agent:
         shots, problems = [], []
         for number in job.get("cameras", []):
             channel = channel_for(self.config.get("cameras", {}), str(number))
+            if channel is None and str(number).isdigit():
+                channel = int(number)  # الخادم يرسل رقم القناة نفسه: تكفي ولو لم تُعرَّف في config.json
             if channel is None:
                 problems.append(f"الكاميرا {number} غير معرّفة في config.json")
                 continue
