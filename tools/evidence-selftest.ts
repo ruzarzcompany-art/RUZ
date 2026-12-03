@@ -86,8 +86,20 @@ assert.equal(result.saved, 2);
 assert.equal(row.status, "done");
 assert.equal(row.frameIds.length, 2);
 
+// الجهاز يرسل كل كاميرا في طلب مستقل: الطلب الثاني يُضاف للمهمة نفسها، والمكرّر يُهمل
+const second = await ingestEvidence(branch, {
+  jobId: job.id,
+  shots: [
+    { cameraNumber: "6", image: jpeg, at: at.toISOString() },
+    { cameraNumber: "2", image: jpeg, at: at.toISOString() },
+  ],
+});
+assert.equal(second.saved, 1, "تُحفظ لقطة الكاميرا الجديدة وتُهمل المكرّرة");
+[row] = await db.select().from(surveillanceEvidence).where(eq(surveillanceEvidence.id, job.id));
+assert.equal(row.frameIds.length, 3);
+
 const frames = await evidenceFrames(branch.id, job.id);
-assert.equal(frames.length, 2);
+assert.equal(frames.length, 3);
 assert.ok(frames.some((f) => f.caption?.startsWith("كاميرا 4")), "لقطة القناة 12 تُنسب للكاميرا 4");
 assert.ok(frames.every((f) => f.image.startsWith("data:image/jpeg;base64,")));
 
@@ -96,7 +108,7 @@ const invoice = sheet.invoices.find((i) => i.id === job.id);
 assert.ok(invoice);
 assert.equal(invoice.invoiceRef, "INV-TEST");
 assert.equal(invoice.orderNumber, "42");
-assert.equal(invoice.shots, 2);
+assert.equal(invoice.shots, 3);
 assert.equal(invoice.status, "done");
 assert.ok(sheet.cashiers.some((c) => c.cashier === "كاشير الفحص" && c.amount >= 15));
 assert.equal(await retryEvidence(branch.id, job.id), "اللقطات محفوظة لهذه الفاتورة");
