@@ -38,6 +38,7 @@ import cv2  # noqa: E402
 
 from logic import (  # noqa: E402
     DoorCounter,
+    DrawerWatcher,
     EvidenceQueue,
     FrameHistory,
     TableConfig,
@@ -73,6 +74,15 @@ SCENE_WIDTH, SCENE_HEIGHT = 160, 90
 SCENE_OSD_BAND = 0.1  # نسبة تُقصّ من أعلى الصورة وأسفلها (كتابة الوقت واسم الكاميرا)
 SCENE_PIXEL_DELTA = 22  # فرق السطوع الذي يُعدّ به البكسل متغيّراً
 SCENE_CHANGED_FRACTION = 0.004  # نسبة البكسلات المتغيّرة التي يُعدّ بها المشهد متغيّراً
+# درج الكاشير: حركة داخل منطقة الدرج تُلتقط وتُحفظ في الجهاز حتى تصل فواتير فوديكس، ثم تُعرض على الخادم
+DRAWER_PATCH = 48  # ضلع الصورة المصغّرة لمنطقة الدرج
+DRAWER_PIXEL_DELTA = 25
+DRAWER_MOVING_FRACTION = 0.06
+DRAWER_SETTLE_SECONDS = 20 * 60  # مهلة قبل سؤال الخادم (الفاتورة تصل من فوديكس متأخرة)
+DRAWER_RETRY_SECONDS = 10 * 60
+DRAWER_MAX_TRIES = 8
+DRAWER_HOLD_MAX = 80  # أقصى ما يُحفظ في الذاكرة من لقطات الدرج
+DRAWER_VERIFY_PER_HOUR = 6  # حد لقطات الدرج التي يتحقق منها النموذج المدفوع في الساعة
 LIVE_STREAM_TIMEOUT_MS = 15_000  # مهلة فتح البث المباشر وقراءة الإطار قبل إعادة الاتصال
 EVIDENCE_SETTLE_FRAMES = 6  # إطارات تُقرأ قبل اعتماد اللقطة (أول الإطارات قد تكون مشوّهة)
 
@@ -104,7 +114,8 @@ class Server:
                 return {"ok": False, "error": f"HTTP {error.code}"}
 
     def config(self) -> dict:
-        return self._request("GET", f"/control/edge/config?branchCode={urllib.parse.quote(self.branch_code)}")
+        # caps: أنواع المناطق الجديدة التي تفهمها هذه النسخة (الخادم لا يرسلها للنسخ الأقدم)
+        return self._request("GET", f"/control/edge/config?branchCode={urllib.parse.quote(self.branch_code)}&caps=drawer")
 
     def events(self, events: list[dict], status: dict | None, evidence: bool = False) -> dict:
         body = {"branchCode": self.branch_code, "events": events, "status": status}
@@ -270,6 +281,21 @@ def scene_changed(reference, current) -> bool:
         return True
     moved = cv2.absdiff(reference, current) > SCENE_PIXEL_DELTA
     return float(moved.mean()) >= SCENE_CHANGED_FRACTION
+def drawer_patch(frame, polygon):
+    """صورة مصغّرة رمادية لمنطقة الدرج، تُقارن بين إطار وآخر لرصد الحركة."""
+    height, width = frame.shape[:2]
+    x1, y1, x2, y2 = bounds(polygon)
+    crop = frame[int(y1 * height) : max(int(y2 * height), int(y1 * height) + 2), int(x1 * width) : max(int(x2 * width), int(x1 * width) + 2)]
+    if crop.size == 0:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    return cv2.GaussianBlur(cv2.resize(gray, (DRAWER_PATCH, DRAWER_PATCH), interpolation=cv2.INTER_AREA), (3, 3), 0)
+
+
+def patch_moving(previous, current) -> bool:
+    if previous is None or current is None or previous.shape != current.shape:
+        return False
+    return float((cv2.absdiff(previous, current) > DRAWER_PIXEL_DELTA).mean()) >= DRAWER_MOVING_FRACTION
 
 
 def crop_zone(frame, polygon, expand: float = 1.25):
@@ -294,6 +320,7 @@ class CameraState:
         # لقطات متابعة الطلب لكل طاولة (الجلوس ثم الوسطى): تبقى في الذاكرة فقط
         # وتُرفق بتنبيه التأخير إن وقع — لا تُرسل ولا تُخزَّن إن وصل الطلب في وقته.
         self.stage_shots: dict[int, list[tuple[float, str]]] = {}
+        self.drawer_patches: dict[int, object] = {}  # آخر صورة مصغّرة لكل منطقة درج
 
     def apply(self, zones: list[dict], thresholds: dict) -> None:
         table_config = TableConfig(
@@ -318,11 +345,34 @@ class CameraState:
                 self.trackers[zone_id] = intrusion_tracker(zone_id)
             elif zone["kind"] == "door":
                 self.trackers[zone_id] = DoorCounter(zone_id, points)
+            elif zone["kind"] == "drawer":
+                self.trackers[zone_id] = DrawerWatcher(zone_id)
+                self.drawer_patches.pop(zone_id, None)
         for zone_id in [z for z in self.zones if z not in seen]:
             self.zones.pop(zone_id, None)
             self.trackers.pop(zone_id, None)
             self.signature.pop(zone_id, None)
             self.stage_shots.pop(zone_id, None)
+            self.drawer_patches.pop(zone_id, None)
+
+    def has_people_zones(self) -> bool:
+        """هل في الكاميرا مناطق تحتاج كشف الأشخاص؟ منطقة الدرج وحدها لا تحتاجه."""
+        return any(zone["kind"] != "drawer" for zone in self.zones.values())
+
+    def watch_drawers(self, now: float, frame) -> list[dict]:
+        """حركة داخل مناطق الدرج بين هذا الإطار وسابقه — بلا كشف أشخاص ولا تكلفة."""
+        events: list[dict] = []
+        for zone_id, zone in self.zones.items():
+            if zone["kind"] != "drawer":
+                continue
+            tracker = self.trackers.get(zone_id)
+            if not isinstance(tracker, DrawerWatcher):
+                continue
+            patch = drawer_patch(frame, zone["points"])
+            moving = patch_moving(self.drawer_patches.get(zone_id), patch)
+            self.drawer_patches[zone_id] = patch
+            events += tracker.update(now, moving)
+        return events
 
     def update(self, now: float, boxes: list, off_hours: bool) -> list[dict]:
         events: list[dict] = []
@@ -364,6 +414,14 @@ class CameraState:
                 ]
             else:
                 shots.append((event["at"], encode_jpeg(frame, 800, 65)))
+        elif kind == "drawer_activity" and zone:
+            # لقطة كاملة للدليل + قصّ حول الدرج يتحقق منه الخادم: هل الدرج مفتوح؟
+            event["image"] = encode_jpeg(frame, 960, 75)
+            event["crop"] = encode_jpeg(crop_zone(frame, zone["points"], 2.6), 900, 85)
+            if earlier and now is not None:
+                event["before"] = [
+                    {"image": encode_jpeg(old, 800, 65), "secondsBefore": round(now - at, 1)} for at, old in earlier
+                ]
         elif zone and zone["kind"] == "table" and kind == "table_uncleared":
             event["image"] = encode_jpeg(crop_zone(frame, zone["points"]), 900, 85)
         else:
@@ -431,6 +489,10 @@ class Agent:
         self.evidence = EvidenceQueue()
         self.evidence_asked = 0.0
         self.analysed_scene: dict[str, object] = {}  # مشهد كل كاميرا عند آخر تحليل في الخادم
+        # لقطات الدرج المنتظرة: (موعد الإرسال، رقم الكاميرا، الحدث)
+        self.drawer_hold: list[tuple[float, str, dict]] = []
+        self.drawer_lock = threading.Lock()
+        self.drawer_verified: list[float] = []  # أوقات اللقطات التي تحقق منها النموذج المدفوع
 
     # الإعدادات من الخادم
     def refresh(self) -> bool:
@@ -556,6 +618,34 @@ class Agent:
                 log.warning("تعذّرت لقطات فاتورة الخصم (مهمة %s): %s", job.get("id"), error)
                 self.evidence.forget(job.get("id"))
 
+    def hold_drawer(self, number: str, event: dict, delay: float = DRAWER_SETTLE_SECONDS) -> None:
+        """تبقى لقطة الدرج في الجهاز حتى تصل فواتير فوديكس، فلا يُسأل الخادم قبل أوانه."""
+        with self.drawer_lock:
+            self.drawer_hold.append((time.time() + delay, number, event))
+            if len(self.drawer_hold) > DRAWER_HOLD_MAX:
+                self.drawer_hold = self.drawer_hold[-DRAWER_HOLD_MAX:]
+
+    def release_drawers(self, now: float) -> None:
+        with self.drawer_lock:
+            due = [item for item in self.drawer_hold if item[0] <= now]
+            self.drawer_hold = [item for item in self.drawer_hold if item[0] > now]
+        self.drawer_verified = [at for at in self.drawer_verified if now - at < 3600]
+        for _, number, event in due:
+            # فوق حد الساعة: يطابق الخادم بالفواتير فقط ولا يصرف لقطة تحليل
+            event["verify"] = len(self.drawer_verified) < DRAWER_VERIFY_PER_HOUR
+            self.enqueue(number, event)
+
+    def drawer_reply(self, number: str, event: dict, verdict: str | None) -> None:
+        if verdict == "retry":
+            tries = int(event.get("tries", 0)) + 1
+            if tries < DRAWER_MAX_TRIES:
+                event["tries"] = tries
+                self.hold_drawer(number, event, DRAWER_RETRY_SECONDS)
+            else:
+                log.warning("لقطة درج لم تُحسم: فواتير فوديكس لم تصل بعد %d محاولات", tries)
+        elif verdict in ("open", "closed", "unclear"):
+            self.drawer_verified.append(time.time())
+
     def enqueue(self, number: str, event: dict) -> None:
         try:
             self.outbox.put_nowait((number, event))
@@ -597,6 +687,8 @@ class Agent:
                 except Exception as error:
                     log.warning("تعذّر إرسال %s (محاولة %d): %s", event["type"], attempt + 1, error)
                     time.sleep(5 * (attempt + 1))
+            if event["type"] == "drawer_activity":
+                self.drawer_reply(number, event, verdict)
             if event["type"] == "table_uncleared" and number in self.states:
                 tracker = self.states[number].trackers.get(event["zoneId"])
                 if isinstance(tracker, TableTracker):
@@ -648,6 +740,11 @@ class Agent:
                 state = self.states.get(number)
                 if state is None:
                     continue
+                for event in state.watch_drawers(tick, frame):
+                    if state.attach_image(event, frame, earlier, tick):
+                        self.hold_drawer(number, event)
+                if not state.has_people_zones():
+                    continue
                 try:
                     boxes = self.detector.people(frame)
                 except Exception as error:
@@ -656,6 +753,7 @@ class Agent:
                 for event in state.update(tick, boxes, off_hours):
                     if state.attach_image(event, frame, earlier, tick):
                         self.enqueue(number, event)
+            self.release_drawers(tick)
             if tick - last_footfall >= FOOTFALL_SECONDS:
                 last_footfall = tick
                 self.send_footfall(tick)

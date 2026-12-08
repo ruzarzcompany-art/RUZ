@@ -24,12 +24,16 @@ import { and, asc, eq, gte, isNotNull, lt, sql } from "drizzle-orm";
 import { getDb } from "../db/index.js";
 import {
   branches,
+  cashExpenses,
   controlFootfall,
   controlSettings,
   controlTableSessions,
   controlZones,
+  foodicsOrders,
   surveillanceCameras,
   surveillanceFrames,
+  surveillancePosEvents,
+  surveillanceSettings,
 } from "../db/schema.js";
 import { controlSettingsFor, footfallStats, patchControlSettings, tableStats } from "./control.js";
 import { createAlert, dayRange, settingsFor, type BranchRow } from "./routes/surveillance.js";
@@ -37,13 +41,14 @@ import { agentKey, cameraForAgentNumber } from "./evidence.js";
 import { safeTimeZone } from "./time.js";
 import { VISION_MODEL, analysePreviewIfDue, isOffHours, latestImageKey, saveImage } from "./vision.js";
 
-export const ZONE_KINDS = ["table", "queue", "door", "restricted"] as const;
+export const ZONE_KINDS = ["table", "queue", "door", "restricted", "drawer"] as const;
 export type ZoneKind = (typeof ZONE_KINDS)[number];
 export const ZONE_KIND_LABELS: Record<ZoneKind, string> = {
   table: "طاولة",
   queue: "طابور الكاشير",
   door: "خط الباب (عدّ الداخلين)",
   restricted: "منطقة ممنوعة خارج الدوام",
+  drawer: "درج الكاشير (فتح بلا بيع)",
 };
 
 const EDGE_OFFLINE_AFTER_MS = 5 * 60_000;
@@ -164,7 +169,10 @@ function displayState(state: Record<string, unknown> | null) {
 }
 
 /** ما يحتاجه جهاز التحليل: المناطق لكل كاميرا والحدود وساعات العمل. */
-export async function edgeConfig(branch: BranchRow) {
+/** أنواع المناطق التي يفهمها كل جهاز مهما كانت نسخته؛ ما عداها يُرسل فقط لمن يعلن دعمه. */
+const BASE_ZONE_KINDS = new Set<string>(["table", "queue", "door", "restricted"]);
+
+export async function edgeConfig(branch: BranchRow, caps: string[] = []) {
   const [control, limits, { zones, cameras }] = await Promise.all([
     controlSettingsFor(branch.id),
     settingsFor(branch.id),
@@ -186,7 +194,10 @@ export async function edgeConfig(branch: BranchRow) {
       .map((camera) => ({
         // الجهاز يعرف الكاميرا برقم قناتها عنده، لا بترتيب عرضها في «سِجل»
         cameraNumber: agentKey(camera),
-        zones: zones.filter((z) => z.cameraId === camera.id && z.isActive).map(({ id, kind, label, points }) => ({ id, kind, label, points })),
+        zones: zones
+          // نسخة الجهاز القديمة تتعطّل عند نوع منطقة لا تعرفه، فلا يصلها (مثل درج الكاشير)
+          .filter((z) => z.cameraId === camera.id && z.isActive && (BASE_ZONE_KINDS.has(z.kind) || caps.includes(z.kind)))
+          .map(({ id, kind, label, points }) => ({ id, kind, label, points })),
       }))
       .filter((camera) => camera.zones.length > 0),
   };
@@ -285,6 +296,117 @@ async function verifyTable(image: Buffer): Promise<{ verdict: TableVerdict; note
   const raw = block.input as { state?: unknown; note?: unknown };
   const verdict = (["dirty", "clean", "occupied", "unclear"] as const).find((v) => v === raw.state) ?? "unclear";
   return { verdict, note: String(raw.note ?? "").slice(0, 300) };
+}
+
+type DrawerVerdict = "open" | "closed" | "unclear";
+
+/** هل درج النقد مفتوح أو تُؤخذ منه نقود؟ يُسأل النموذج فقط عن حركة لم تقابلها فاتورة ولا مصروف. */
+async function verifyDrawer(image: Buffer): Promise<{ verdict: DrawerVerdict; note: string }> {
+  anthropic ??= new Anthropic();
+  const message = await anthropic.messages.create({
+    model: VISION_MODEL,
+    max_tokens: 300,
+    tools: [
+      {
+        name: "drawer_state",
+        description: "Report the state of the cash drawer at a restaurant cashier counter.",
+        input_schema: {
+          type: "object",
+          properties: {
+            state: { type: "string", enum: ["open", "closed", "unclear"] },
+            note: { type: "string", description: "Short Arabic description of what is seen at the drawer and who is there." },
+          },
+          required: ["state"],
+        },
+      },
+    ],
+    tool_choice: { type: "tool", name: "drawer_state" },
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/jpeg", data: image.toString("base64") } },
+          {
+            type: "text",
+            text: [
+              "This is a crop around the CASH DRAWER of a restaurant cashier counter, from a CCTV camera seen from above (may be low resolution).",
+              "The cash drawer is in the centre of the crop. Decide its state:",
+              "- open: the drawer tray is visibly pulled out (cash compartments / banknotes / coin tray visible), OR a hand is inside the drawer, OR a person is holding banknotes at the drawer.",
+              "- closed: the drawer front is shut and nobody is handling cash at it.",
+              "- unclear: the drawer is hidden by a body or object, or the image is too dark, blurred or small to decide.",
+              "Only answer open when you can actually see the open tray or cash being handled. If unsure, answer unclear.",
+              "Write the note in short Arabic: what is seen, and a neutral description of the person at the drawer (clothing colour, cap) — never guess identity. Call the drawer_state tool.",
+            ].join("\n"),
+          },
+        ],
+      },
+    ],
+  });
+  const block = message.content.find((item) => item.type === "tool_use");
+  if (!block || block.type !== "tool_use") throw new Error("لم يُرجع النموذج نتيجة");
+  const raw = block.input as { state?: unknown; note?: unknown };
+  const verdict = (["open", "closed", "unclear"] as const).find((v) => v === raw.state) ?? "unclear";
+  return { verdict, note: String(raw.note ?? "").slice(0, 300) };
+}
+
+/** مصروف الدرج يُكتب في «سِجل» بعد الصرف بدقائق، فنافذته أوسع من نافذة الفاتورة. */
+const DRAWER_EXPENSE_MINUTES = 10;
+
+/** هل دفعة نقدية ضمن الفاتورة؟ البطاقة لا تفتح الدرج. فاتورة بلا تفاصيل دفع تُعدّ نقدية (لا نعرف). */
+export function hasCashPayment(paymentsJson: string): boolean {
+  let payments: Array<{ name?: unknown; type?: unknown }> = [];
+  try {
+    payments = JSON.parse(paymentsJson || "[]");
+  } catch {
+    return true;
+  }
+  if (!Array.isArray(payments) || payments.length === 0) return true;
+  return payments.some((p) => /cash|نقد|كاش/i.test(`${p?.name ?? ""} ${p?.type ?? ""}`));
+}
+
+/**
+ * ما الذي يبرّر حركة عند الدرج في هذه اللحظة؟ فاتورة نقدية في فوديكس ضمن نافذة المطابقة،
+ * أو مصروف درج مسجَّل. «pending» = مزامنة فوديكس لم تغطِّ اللحظة بعد، فيعيد الجهاز السؤال لاحقاً.
+ */
+async function drawerJustification(branch: BranchRow, at: Date): Promise<{ state: "matched" | "unmatched" | "pending"; note: string; minutes: number }> {
+  const db = getDb();
+  const limits = await settingsFor(branch.id);
+  const minutes = Math.max(1, limits.foodicsMatchMinutes);
+  const windowMs = minutes * 60_000;
+  const [sync] = await db
+    .select({ at: surveillanceSettings.foodicsLastSyncAt })
+    .from(surveillanceSettings)
+    .where(eq(surveillanceSettings.branchId, branch.id));
+  const from = new Date(at.getTime() - windowMs);
+  const to = new Date(at.getTime() + windowMs);
+  const orders = await db
+    .select({ reference: foodicsOrders.reference, state: foodicsOrders.state, total: foodicsOrders.total, paymentsJson: foodicsOrders.paymentsJson })
+    .from(foodicsOrders)
+    .where(
+      and(
+        eq(foodicsOrders.branchId, branch.id),
+        sql`(${foodicsOrders.closedAt} BETWEEN ${from} AND ${to} OR ${foodicsOrders.openedAt} BETWEEN ${from} AND ${to})`,
+      ),
+    )
+    .limit(10);
+  const cash = orders.filter((o) => (o.state === "closed" || o.state === "returned") && hasCashPayment(o.paymentsJson));
+  if (cash.length) return { state: "matched", note: `فاتورة نقدية #${cash[0].reference}`, minutes };
+  const expenseMs = DRAWER_EXPENSE_MINUTES * 60_000;
+  const expenses = await db
+    .select({ description: cashExpenses.description })
+    .from(cashExpenses)
+    .where(
+      and(
+        eq(cashExpenses.branchId, branch.id),
+        gte(cashExpenses.createdAt, new Date(at.getTime() - expenseMs)),
+        lt(cashExpenses.createdAt, new Date(at.getTime() + expenseMs)),
+      ),
+    )
+    .limit(1);
+  if (expenses.length) return { state: "matched", note: `مصروف درج مسجَّل: ${expenses[0].description}`, minutes };
+  // لا حكم قبل أن تغطي مزامنة فوديكس نافذة الحدث
+  if (!sync?.at || sync.at.getTime() < to.getTime()) return { state: "pending", note: "", minutes };
+  return { state: "unmatched", note: "", minutes };
 }
 
 type OrderVerdict = "served" | "waiting" | "empty" | "unclear";
@@ -489,6 +611,58 @@ export async function ingestEdgeEvent(branch: BranchRow, raw: Record<string, unk
         set: { leftAt: values.leftAt, firstVisitSeconds: values.firstVisitSeconds, clearedSeconds: values.clearedSeconds, maxPeople: values.maxPeople },
       });
     return { ok: true, type };
+  }
+
+  if (type === "drawer_activity") {
+    // حركة عند درج الكاشير رصدها الجهاز (مجاناً). لا تُصرف لقطة تحليل إلا إن لم تقابلها
+    // فاتورة نقدية ولا مصروف درج، ولا يخرج تنبيه إلا إن رأى النموذج الدرج مفتوحاً فعلاً.
+    if (zone.kind !== "drawer") return { ok: false, type, error: "المنطقة ليست درج كاشير" };
+    const why = await drawerJustification(branch, at);
+    if (why.state === "pending") return { ok: true, type, raised: false, verdict: "retry" };
+    if (why.state === "matched") return { ok: true, type, raised: false, verdict: "matched" };
+    const crop = decodeImage(raw.crop) ?? image;
+    if (!crop || raw.verify === false) return { ok: true, type, raised: false, verdict: "skipped" };
+    let seen: { verdict: DrawerVerdict; note: string };
+    try {
+      seen = await verifyDrawer(crop);
+    } catch (error) {
+      console.error("[edge] تعذّر التحقق من لقطة الدرج:", error instanceof Error ? error.message : error);
+      return { ok: true, type, raised: false, verdict: "unclear" };
+    }
+    if (seen.verdict !== "open") return { ok: true, type, raised: false, verdict: seen.verdict };
+    const drawerDetails =
+      `فتح درج الكاشير بلا بيع: لا فاتورة نقدية في فوديكس خلال ±${why.minutes} دقائق ولا مصروف درج مسجَّل خلال ±${DRAWER_EXPENSE_MINUTES} دقائق` +
+      `${seen.note ? ` — ${seen.note}` : ""}. رصد مباشر من الكاميرا ${camera.cameraNumber}.`;
+    const drawerAlert = await createAlert({
+      branchId: branch.id,
+      alertType: "drawer_no_sale",
+      cameraId: camera.id,
+      occurredAt: at,
+      location: `الكاشير${zone.label ? ` — ${zone.label}` : ""}`,
+      confidence: "high",
+      details: drawerDetails,
+      source: "auto",
+      sourceRef: `edge:${zone.id}:drawer:${Math.floor(at.getTime() / 1000)}`,
+    });
+    if (!drawerAlert.duplicate) {
+      await db.insert(surveillancePosEvents).values({
+        branchId: branch.id,
+        eventType: "drawer_no_sale",
+        occurredAt: at,
+        cameraId: camera.id,
+        source: "auto",
+        matchStatus: "unmatched",
+        matchNote: `مطابقة فوديكس: لا فاتورة نقدية ولا مصروف درج قرب وقت الفتح.`,
+        notes: `رصد مباشر — ${seen.note}`.slice(0, 500),
+      });
+      const shots = [...earlierShots(raw.before, at, 120), ...(image ? [{ image, at }] : [])];
+      for (const shot of shots) {
+        await saveEvidence({ branch, camera, image: shot.image, at: shot.at, alertId: drawerAlert.id, people, note: drawerDetails }).catch((error) =>
+          console.error("[edge] تعذّر حفظ لقطة الدرج:", error instanceof Error ? error.message : error),
+        );
+      }
+    }
+    return { ok: true, type, raised: !drawerAlert.duplicate, alertId: drawerAlert.id, verdict: "open" };
   }
 
   if (seconds < 1) return { ok: false, type, error: "مدة الحدث مفقودة" };

@@ -428,12 +428,13 @@ body{font-family:"IBM Plex Sans Arabic","Segoe UI",sans-serif;margin:0;padding:8
 
 /* ── التحليل المباشر: حالة الجهاز ورسم المناطق ─────────────────── */
 
-const ZONE_COLORS = { table: "#7f9d63", queue: "#d9a13b", door: "#6fa8dc", restricted: "#c25c44" };
+const ZONE_COLORS = { table: "#7f9d63", queue: "#d9a13b", door: "#6fa8dc", restricted: "#c25c44", drawer: "#b072d1" };
 const ZONE_HINTS = {
   table: "انقر على زوايا سطح الطاولة نفسه (لا الكراسي) — 3 نقاط على الأقل.",
   queue: "ارسم المساحة التي يقف فيها العملاء أمام الكاشير.",
   door: "انقر نقطتين عبر عتبة الباب من اليسار إلى اليمين. الدخول = العبور نحو أسفل الصورة؛ إن كان الداخل يتجه لأعلى الصورة فارسمه من اليمين إلى اليسار.",
   restricted: "ارسم أرضية المنطقة الممنوعة خارج الدوام (المستودع، مدخل الباب الخلفي).",
+  drawer: "ارسم مربعاً حول درج النقد نفسه وهو مفتوح (الدرج والمساحة التي يخرج إليها فقط، لا الكاونتر كله).",
 };
 
 const zoneState = { zones: [], cameras: [], image: null, draft: [] };

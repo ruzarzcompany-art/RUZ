@@ -420,6 +420,47 @@ class SustainedTracker:
         return []
 
 
+class DrawerWatcher:
+    """حركة عند درج الكاشير: حدث واحد حين تستمر الحركة، ثم مهلة قبل الحدث التالي.
+
+    الجهاز لا يحكم هنا: يلتقط اللحظة فقط، والخادم يطابقها بفواتير فوديكس النقدية
+    ومصاريف الدرج، وما لا مبرّر له يُعرض على نموذج الرؤية ليتأكد أن الدرج مفتوح.
+    """
+
+    def __init__(self, zone_id: int, hold_seconds: float = 0.9, rearm_seconds: float = 120.0):
+        self.zone_id = zone_id
+        self.hold_seconds = hold_seconds
+        self.rearm_seconds = rearm_seconds
+        self.since: float | None = None
+        self.last_fired: float | None = None
+
+    def live(self, now: float) -> dict:
+        return {"state": "ok", "seconds": 0, "people": 0, "alert": False}
+
+    def update(self, now: float, moving: bool) -> list[dict]:
+        if not moving:
+            self.since = None
+            return []
+        if self.since is None:
+            self.since = now
+        if now - self.since < self.hold_seconds:
+            return []
+        if self.last_fired is not None and now - self.last_fired < self.rearm_seconds:
+            return []
+        self.last_fired = now
+        return [
+            {
+                "type": "drawer_activity",
+                "zoneId": self.zone_id,
+                "since": self.since,
+                "at": now,
+                "seconds": max(1, int(now - self.since)),
+                "people": 0,
+                "wantImage": True,
+            }
+        ]
+
+
 def queue_tracker(zone_id: int, queue_max: int, queue_seconds: float) -> SustainedTracker:
     return SustainedTracker(zone_id, "queue_long", queue_max, queue_seconds, rearm_seconds=120.0)
 
