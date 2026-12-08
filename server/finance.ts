@@ -375,18 +375,44 @@ export interface MonthlyTotals {
   openingBalance: number;
   /** مجموع النقدي المتراكم من تقفيلات الشهر */
   cashSalesTotal: number;
+  /** الرجيع النقدي: ما رُدّ للعملاء نقداً من الدرج (يُطرح من النقدي) */
+  cashRefundsTotal?: number;
   /** مجموع المصاريف والمشتريات النقدية من السجل الموحّد */
   expensesTotal: number;
 }
 
 /**
- * الصافي الحالي = المرحّل + النقدي المتراكم من التقفيلات − المصاريف النقدية.
+ * الرجيع النقدي لتقفيلة واحدة، مستخرجاً من أرقامها المحفوظة نفسها:
+ *   المتوقّع = العهدة + النقد − مصاريف الدرج − الرجيع النقدي
+ * فالرجيع = العهدة + النقد − مصاريف الدرج − المتوقّع. وهو الرقم نفسه الذي
+ * تعرضه بطاقة «النقد بدون الرجيع» في تقفيل اليوم، فلا يختلف الشهر عن اليوم.
+ */
+export function cashRefundOf(row: {
+  openingFloat: number;
+  cashSales: number;
+  expenses: number;
+  expectedCash: number;
+}): number {
+  return Math.max(
+    0,
+    round2(
+      (Number(row.openingFloat) || 0) +
+        (Number(row.cashSales) || 0) -
+        (Number(row.expenses) || 0) -
+        (Number(row.expectedCash) || 0),
+    ),
+  );
+}
+
+/**
+ * الصافي الحالي = المرحّل + النقدي المتراكم − الرجيع النقدي − المصاريف النقدية.
  * يُعرض طوال الشهر لا في نهايته فقط.
  */
 export function monthlyNet(totals: MonthlyTotals): number {
   return round2(
     (Number(totals.openingBalance) || 0) +
       (Number(totals.cashSalesTotal) || 0) -
+      (Number(totals.cashRefundsTotal) || 0) -
       (Number(totals.expensesTotal) || 0),
   );
 }

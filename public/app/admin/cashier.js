@@ -522,6 +522,7 @@ export async function loadMonthlyBalance() {
   const chips = [
     ["المرحّل من الشهر السابق", formatMoney(summary.openingBalance)],
     ["النقدي المتراكم من التقفيلات", formatMoney(summary.cashSalesTotal)],
+    ["الرجيع النقدي (يُطرح)", formatMoney(summary.cashRefundsTotal ?? 0)],
     ["المصاريف والمشتريات النقدية", formatMoney(summary.expensesTotal)],
     ["الرصيد المتراكم للشهر", formatMoney(summary.netAmount)],
     ["حالة الشهر", result.statusLabel ?? "مفتوح"],

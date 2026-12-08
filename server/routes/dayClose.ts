@@ -29,6 +29,7 @@ import {
   upsertDayClose,
 } from "../dayClose.js";
 import { foodicsDaySales } from "../foodics.js";
+import { cashRefundOf } from "../finance.js";
 import { isoDateInZone } from "../time.js";
 import { loadBranch } from "./surveillance.js";
 import { clampFrom, financeStartDate, setFinanceStartDate } from "../financeStart.js";
@@ -139,7 +140,7 @@ async function cashBox(branchId: number, startDate: string | null, today: string
     cashSales += d.cashSales;
     drawerExpenses += d.expenses;
     // المتوقّع = العهدة + النقد − مصاريف الدرج − المرتجعات النقدية
-    cashRefunds += Math.max(0, d.openingFloat + d.cashSales - d.expenses - d.expectedCash);
+    cashRefunds += cashRefundOf(d);
     if (open) {
       pendingDays += 1;
       collected += d.expectedCash - d.openingFloat;

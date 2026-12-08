@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import {
   aggregateMonthlySales,
+  cashRefundOf,
   carryOverAmount,
   commissionOf,
   commissionRateOf,
@@ -172,6 +173,29 @@ check("بداية الشهر الجديد = صافي الشهر المُقفل",
   assert.equal(carry.nextOpening, 47500);
   assert.equal(august, 72500);
   return "47500 + 30000 − 5000 = 72500";
+});
+
+check("الرجيع النقدي يُطرح من صافي الشهر (نوفمبر 2026)", () => {
+  const november = monthlyNet({
+    openingBalance: 0,
+    cashSalesTotal: 19915.5,
+    cashRefundsTotal: 991,
+    expensesTotal: 10891.69,
+  });
+  assert.equal(november, 8032.81);
+  return "19915.5 − 991 − 10891.69 = 8032.81";
+});
+
+check("رجيع التقفيلة = العهدة + النقد − مصاريف الدرج − المتوقّع", () => {
+  assert.equal(
+    cashRefundOf({ openingFloat: 500, cashSales: 800, expenses: 100, expectedCash: 1150 }),
+    50,
+  );
+  assert.equal(
+    cashRefundOf({ openingFloat: 500, cashSales: 800, expenses: 100, expectedCash: 1200 }),
+    0,
+  );
+  return "500 + 800 − 100 − 1150 = 50";
 });
 
 /* ── 4) إقفال شهر بتصفير ──────────────────────────────────────── */
