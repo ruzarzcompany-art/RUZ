@@ -68,6 +68,7 @@ LIVE_HOLD_SECONDS = 40
 FOOTFALL_SECONDS = 300
 EVIDENCE_POLL_SECONDS = 60  # سؤال الخادم عن لقطات «فواتير الخصم» المطلوبة
 EVIDENCE_OPEN_TIMEOUT_MS = 10_000
+LIVE_STREAM_TIMEOUT_MS = 15_000  # مهلة فتح البث المباشر وقراءة الإطار قبل إعادة الاتصال
 EVIDENCE_SETTLE_FRAMES = 6  # إطارات تُقرأ قبل اعتماد اللقطة (أول الإطارات قد تكون مشوّهة)
 
 
@@ -129,7 +130,13 @@ class Camera(threading.Thread):
     def run(self) -> None:
         delay = 2.0
         while not self.stop_flag.is_set():
-            capture = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+            # مهلة للفتح والقراءة: بلا مهلة يعلق read() للأبد حين ينقطع البث بصمت
+            # (إعادة تشغيل جهاز التسجيل أو هبّة في الشبكة) فتتجمّد الكاميرا حتى يُعاد تشغيل الجهاز.
+            capture = cv2.VideoCapture(
+                self.url,
+                cv2.CAP_FFMPEG,
+                [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, LIVE_STREAM_TIMEOUT_MS, cv2.CAP_PROP_READ_TIMEOUT_MSEC, LIVE_STREAM_TIMEOUT_MS],
+            )
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not capture.isOpened():
                 self.ok = False
@@ -140,15 +147,18 @@ class Camera(threading.Thread):
             log.info("الكاميرا %s: البث يعمل", self.number)
             delay = 2.0
             failures = 0
+            last_good = time.time()
             while not self.stop_flag.is_set():
                 grabbed, frame = capture.read()
                 if not grabbed or frame is None:
                     failures += 1
-                    if failures > 50:
+                    # القراءة الفاشلة قد تستغرق المهلة كاملة، فالحكم بالزمن لا بعدد المحاولات وحده
+                    if failures > 50 or time.time() - last_good > LIVE_STREAM_TIMEOUT_MS / 1000:
                         break
                     time.sleep(0.05)
                     continue
                 failures = 0
+                last_good = time.time()
                 with self.lock:
                     self.frame = frame
                     self.frame_at = time.time()
