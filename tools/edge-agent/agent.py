@@ -68,6 +68,11 @@ LIVE_HOLD_SECONDS = 40
 FOOTFALL_SECONDS = 300
 EVIDENCE_POLL_SECONDS = 60  # سؤال الخادم عن لقطات «فواتير الخصم» المطلوبة
 EVIDENCE_OPEN_TIMEOUT_MS = 10_000
+# مقارنة المشهد بآخر لقطة حلّلها الخادم: مشهد لم يتغيّر لا تُصرف عليه لقطة تحليل مدفوعة
+SCENE_WIDTH, SCENE_HEIGHT = 160, 90
+SCENE_OSD_BAND = 0.1  # نسبة تُقصّ من أعلى الصورة وأسفلها (كتابة الوقت واسم الكاميرا)
+SCENE_PIXEL_DELTA = 22  # فرق السطوع الذي يُعدّ به البكسل متغيّراً
+SCENE_CHANGED_FRACTION = 0.004  # نسبة البكسلات المتغيّرة التي يُعدّ بها المشهد متغيّراً
 LIVE_STREAM_TIMEOUT_MS = 15_000  # مهلة فتح البث المباشر وقراءة الإطار قبل إعادة الاتصال
 EVIDENCE_SETTLE_FRAMES = 6  # إطارات تُقرأ قبل اعتماد اللقطة (أول الإطارات قد تكون مشوّهة)
 
@@ -107,8 +112,11 @@ class Server:
             body["evidence"] = True  # يطلب مهام لقطات «فواتير الخصم» المعلّقة
         return self._request("POST", "/control/edge/events", body)
 
-    def preview(self, camera_number: str, image_b64: str) -> dict:
-        return self._request("POST", "/control/edge/preview", {"branchCode": self.branch_code, "cameraNumber": camera_number, "image": image_b64})
+    def preview(self, camera_number: str, image_b64: str, changed: bool | None = None) -> dict:
+        body = {"branchCode": self.branch_code, "cameraNumber": camera_number, "image": image_b64}
+        if changed is not None:
+            body["changed"] = changed
+        return self._request("POST", "/control/edge/preview", body)
 
 
 # ── الكاميرا ─────────────────────────────────────────────────────────
@@ -245,6 +253,23 @@ def encode_jpeg(frame, max_width: int, quality: int = 80) -> str:
         frame = cv2.resize(frame, (max_width, int(height * max_width / width)))
     ok, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
     return base64.b64encode(buffer.tobytes()).decode() if ok else ""
+
+
+def scene_signature(frame):
+    """صورة مصغّرة رمادية للمشهد تُقارن بها اللقطات. يُقصّ الشريطان العلوي والسفلي
+    لأن فيهما كتابة الوقت واسم الكاميرا، والوقت يتغيّر كل ثانية."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    small = cv2.GaussianBlur(cv2.resize(gray, (SCENE_WIDTH, SCENE_HEIGHT), interpolation=cv2.INTER_AREA), (5, 5), 0)
+    band = max(1, int(SCENE_HEIGHT * SCENE_OSD_BAND))
+    return small[band : SCENE_HEIGHT - band]
+
+
+def scene_changed(reference, current) -> bool:
+    """هل تغيّر المشهد عن اللقطة المرجعية؟ الشك يُحسب تغيّراً (التحليل أسلم من التفويت)."""
+    if reference is None or reference.shape != current.shape:
+        return True
+    moved = cv2.absdiff(reference, current) > SCENE_PIXEL_DELTA
+    return float(moved.mean()) >= SCENE_CHANGED_FRACTION
 
 
 def crop_zone(frame, polygon, expand: float = 1.25):
@@ -405,6 +430,7 @@ class Agent:
         self.live_until = 0.0
         self.evidence = EvidenceQueue()
         self.evidence_asked = 0.0
+        self.analysed_scene: dict[str, object] = {}  # مشهد كل كاميرا عند آخر تحليل في الخادم
 
     # الإعدادات من الخادم
     def refresh(self) -> bool:
@@ -641,12 +667,17 @@ class Agent:
     def _preview(self, number: str, frame, live: bool = False) -> None:
         try:
             image = encode_jpeg(frame, 960, 60) if live else encode_jpeg(frame, 1280, 80)
+            scene = scene_signature(frame)
+            changed = scene_changed(self.analysed_scene.get(number), scene)
             reply = {}
             for candidate in dict.fromkeys([self.server_numbers.get(number, number), number, short_number(number)]):
-                reply = self.server.preview(candidate, image)
+                reply = self.server.preview(candidate, image, changed)
                 if reply.get("ok"):
                     self.server_numbers[number] = candidate
                     break
+            # المرجع يتحدّث فقط حين يحلّل الخادم اللقطة فعلاً، فيتراكم التغيّر حتى يُحلَّل
+            if reply.get("ok") and reply.get("analysed"):
+                self.analysed_scene[number] = scene
             if reply.get("ok"):
                 if not live:
                     log.info("رُفعت معاينة الكاميرا %s", number)

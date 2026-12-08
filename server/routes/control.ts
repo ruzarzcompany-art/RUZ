@@ -715,7 +715,10 @@ controlRouter.post("/control/edge/preview", async (req: Request, res: Response) 
   const branch = await edgeBranch(req, res, body.branchCode);
   if (!branch) return;
   await touchEdge(branch.id);
-  const saved = await savePreview(branch, (asString(body.cameraNumber, 40) ?? "").trim(), body.image);
+  // changed: الجهاز يخبرنا إن تغيّر المشهد عن آخر لقطة حُلّلت؛ analysed يعيد له النتيجة ليحدّث مرجعه.
+  const outcome = { analysed: false };
+  const changed = typeof body.changed === "boolean" ? body.changed : undefined;
+  const saved = await savePreview(branch, (asString(body.cameraNumber, 40) ?? "").trim(), body.image, changed, outcome);
   if (!saved) return bad(res, "الكاميرا غير معروفة أو الصورة غير صالحة (JPEG حتى 1.5MB)");
-  res.json({ ok: true });
+  res.json({ ok: true, analysed: outcome.analysed });
 });

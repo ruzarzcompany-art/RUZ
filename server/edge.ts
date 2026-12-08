@@ -617,7 +617,13 @@ export async function ingestEdgeEvent(branch: BranchRow, raw: Record<string, unk
 }
 
 /** لقطة معاينة للكاميرا (لرسم المناطق عليها) — تُحفظ بلا أي تحليل. */
-export async function savePreview(branch: BranchRow, cameraNumber: string, imageValue: unknown): Promise<boolean> {
+export async function savePreview(
+  branch: BranchRow,
+  cameraNumber: string,
+  imageValue: unknown,
+  changed?: boolean,
+  outcome?: { analysed: boolean },
+): Promise<boolean> {
   const image = decodeImage(imageValue);
   if (!image) return false;
   const db = getDb();
@@ -634,9 +640,11 @@ export async function savePreview(branch: BranchRow, cameraNumber: string, image
     .set({ lastFrameAt: new Date(), ...(camera.consecutiveFailures > 0 ? { consecutiveFailures: 0, lastError: "" } : {}) })
     .where(eq(surveillanceCameras.id, camera.id));
   // الكاميرات المفعّل عليها الكشف الآلي تُحلَّل بهذه اللقطة حين يحين موعدها.
-  await analysePreviewIfDue(camera, branch, image).catch((error) => {
+  const analysed = await analysePreviewIfDue(camera, branch, image, changed).catch((error) => {
     console.error("[edge] تعذّر تحليل لقطة الكاميرا", camera.cameraNumber, error);
+    return false;
   });
+  if (outcome) outcome.analysed = analysed;
   return true;
 }
 
