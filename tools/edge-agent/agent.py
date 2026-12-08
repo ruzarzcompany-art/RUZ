@@ -281,6 +281,8 @@ def scene_changed(reference, current) -> bool:
         return True
     moved = cv2.absdiff(reference, current) > SCENE_PIXEL_DELTA
     return float(moved.mean()) >= SCENE_CHANGED_FRACTION
+
+
 def drawer_patch(frame, polygon):
     """صورة مصغّرة رمادية لمنطقة الدرج، تُقارن بين إطار وآخر لرصد الحركة."""
     height, width = frame.shape[:2]
