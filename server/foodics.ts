@@ -276,6 +276,8 @@ async function posEventExists(branchId: number, key: string): Promise<boolean> {
   return Boolean(row);
 }
 
+const ORDER_INCLUDE = "products.product,payments.payment_method,creator";
+
 /** يحوّل فاتورة فوديكس الخام إلى صف `foodics_orders` (يُستخدم في المزامنة والسحب التاريخي). */
 async function orderValues(o: Json, branch: BranchRow, nameCache: Map<string, number | null>) {
   const foodicsId = String(o.id ?? "");
@@ -291,6 +293,7 @@ async function orderValues(o: Json, branch: BranchRow, nameCache: Map<string, nu
     when(pick(o, "kitchen_done_at", "kitchen_ready_at", "ready_at", "prepared_at")) ??
     (itemDone.length ? new Date(Math.max(...itemDone.map((d) => d.getTime()))) : null);
   const creatorName = String(pick(o, "creator.name", "closer.name", "cashier.name") ?? "");
+  const customerName = String(pick(o, "customer.name") ?? "").trim().slice(0, 120);
   const cashierId = await employeeByName(creatorName, nameCache);
   const reference = String(pick(o, "reference", "number", "check_number") ?? foodicsId);
   const orderNumber = String(pick(o, "number", "check_number") ?? "");
@@ -314,6 +317,7 @@ async function orderValues(o: Json, branch: BranchRow, nameCache: Map<string, nu
     paymentsJson: JSON.stringify(payments),
     itemsJson: JSON.stringify(items.map(({ kitchenDoneAt: _k, ...rest }) => rest)),
     creatorName,
+    customerName,
     cashierEmployeeId: cashierId,
     syncedAt: new Date(),
   };
@@ -326,11 +330,19 @@ async function syncOrders(branch: BranchRow, foodicsBranchId: string, since: Dat
   const params: Record<string, string> = {
     "filter[branch_id]": foodicsBranchId,
     "filter[updated_after]": updatedAfter,
-    include: "products.product,payments.payment_method,creator",
+    include: `${ORDER_INCLUDE},customer`,
     sort: "updated_at",
     per_page: "100",
   };
-  const list = await foodicsList("orders", params);
+  let list: Json[];
+  try {
+    list = await foodicsList("orders", params);
+  } catch (error) {
+    // لو رفض فوديكس تضمين العميل لا تتوقف مزامنة الفواتير: نعيدها بلا اسم العميل
+    if (!(error instanceof FoodicsError) || ![400, 404, 422].includes(error.status)) throw error;
+    stats.notes.push("فوديكس رفض تضمين اسم العميل؛ سُحبت الفواتير بدونه");
+    list = await foodicsList("orders", { ...params, include: ORDER_INCLUDE });
+  }
   list.sort((a, b) => String(a.updated_at ?? "").localeCompare(String(b.updated_at ?? "")));
   const nameCache = new Map<string, number | null>();
 
@@ -703,6 +715,16 @@ export function isStaffMeal(order: { state: string; total: number; discount: num
   return order.state === "closed" && order.discount > 0 && order.total <= 0.01;
 }
 
+/** يجمع الوجبات باسم الموظف المكتوب في خانة العميل (بلا فرق في المسافات)؛ المفتاح الفارغ = بلا اسم. */
+export function mealsByEmployee<T extends { customerName: string }>(meals: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const meal of meals) {
+    const name = meal.customerName.trim().replace(/\s+/g, " ");
+    groups.set(name, [...(groups.get(name) ?? []), meal]);
+  }
+  return groups;
+}
+
 /**
  * وجبات الموظفين: تُعدّ فواتير الخصم الكامل في اليوم وتُقارن بالمسموح
  * (وجبتان × عدد من حضّروا ذلك اليوم). التجاوز يصل المالك بعدد الوجبات وأرقام فواتيرها.
@@ -717,12 +739,31 @@ async function checkStaffMeals(branch: BranchRow, date: string, stats: SyncStats
       total: foodicsOrders.total,
       discount: foodicsOrders.discount,
       creatorName: foodicsOrders.creatorName,
+      customerName: foodicsOrders.customerName,
       cashierEmployeeId: foodicsOrders.cashierEmployeeId,
     })
     .from(foodicsOrders)
     .where(and(eq(foodicsOrders.branchId, branch.id), eq(foodicsOrders.businessDate, date), sql`${foodicsOrders.discount} > 0`));
   const meals = orders.filter(isStaffMeal);
   if (!meals.length) return;
+
+  // لكل موظف باسمه (خانة العميل في فاتورة الوجبة): الثالثة فما فوق تنبيه
+  for (const [name, list] of mealsByEmployee(meals)) {
+    if (!name || list.length <= STAFF_MEALS_PER_EMPLOYEE) continue;
+    const over = await createAlert({
+      branchId: branch.id,
+      alertType: "staff_meals_over",
+      occurredAt: new Date(),
+      location: "الكاشير",
+      confidence: "high",
+      details:
+        `يوم ${date}: ${name} أخذ ${list.length} وجبات والمسموح ${STAFF_MEALS_PER_EMPLOYEE}. ` +
+        `الفواتير: ${list.map((m) => `#${m.reference}`).join("، ")}. سجّلها: ${[...new Set(list.map((m) => m.creatorName || "غير معروف"))].join("، ")}.`,
+      source: "auto",
+      sourceRef: `staff-meals:${date}:${name}:${list.length}`,
+    });
+    if (!over.duplicate) stats.alerts.push(over.id);
+  }
   const { start, end } = dayRange(date, branch.timezone);
   const [present] = await db
     .select({ count: sql<number>`count(distinct ${attendanceLogs.employeeId})` })
@@ -754,6 +795,7 @@ async function checkStaffMeals(branch: BranchRow, date: string, stats: SyncStats
       `يوم ${date}: ${meals.length} وجبة موظف (فواتير خصم كامل) بقيمة ${value} ريال، والمسموح ${allowed} ` +
       `(${STAFF_MEALS_PER_EMPLOYEE} × ${staff} موظف حضّروا) — زيادة ${meals.length - allowed}. ` +
       `سجّلها: ${[...byCashier].map(([name, count]) => `${name} ${count}`).join("، ")}. ` +
+      `لمن: ${[...mealsByEmployee(meals)].map(([name, list]) => `${name || "بلا اسم"} ${list.length}`).join("، ")}. ` +
       `الفواتير: ${meals.map((m) => `#${m.reference}`).slice(-12).join("، ")}.`,
     source: "auto",
     // تنبيه واحد لكل زيادة جديدة في اليوم، لا لكل مزامنة

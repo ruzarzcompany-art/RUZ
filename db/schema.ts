@@ -1967,6 +1967,8 @@ export const foodicsOrders = pgTable(
     /** [{ name, sku, quantity, status }] */
     itemsJson: text("items_json").notNull().default("[]"),
     creatorName: text("creator_name").notNull().default(""),
+    /** اسم العميل على الفاتورة في فوديكس — في وجبة الموظف يُكتب فيه اسم الموظف */
+    customerName: text("customer_name").notNull().default(""),
     cashierEmployeeId: integer("cashier_employee_id").references(() => employees.id, {
       onDelete: "set null",
     }),
