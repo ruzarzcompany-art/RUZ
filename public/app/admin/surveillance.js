@@ -375,6 +375,144 @@ async function submitReview(event) {
   await refreshAll();
 }
 
+/* ── صنّف الصور: مهم / غير مهم ─────────────────────────────────── */
+
+const CLASSIFY_DAYS = 14;
+const CLASSIFY_PAGE = 12;
+const classify = { pending: [], shown: 0, reviewed: [] };
+
+function isoDaysAgo(days) {
+  const d = new Date(`${todayIso()}T12:00:00`);
+  d.setDate(d.getDate() - days);
+  return d.toISOString().slice(0, 10);
+}
+
+function alertHasPhoto(alert) {
+  return alert.evidenceCount > 0 || (alert.source === "auto" && (alert.clipRef ?? "").includes("لقطة #"));
+}
+
+async function refreshClassify() {
+  const list = el("sv-classify-list");
+  list.textContent = "";
+  classify.pending = [];
+  classify.reviewed = [];
+  classify.shown = 0;
+  const params = new URLSearchParams({ branchId: branchId(), from: isoDaysAgo(CLASSIFY_DAYS), to: todayIso() });
+  const res = await api(`/surveillance/alerts?${params}`);
+  if (!res.ok) {
+    result(res.error, "error");
+    return;
+  }
+  for (const alert of res.alerts) {
+    if (!alertHasPhoto(alert)) continue;
+    if (alert.status === "confirmed" || alert.status === "dismissed") classify.reviewed.push(alert);
+    else classify.pending.push(alert);
+  }
+  renderClassifyMore();
+  renderClassifySummary();
+}
+
+function renderClassifyMore() {
+  const list = el("sv-classify-list");
+  const types = new Map((state.meta?.alertTypes ?? []).map((t) => [t.key, t]));
+  const next = classify.pending.slice(classify.shown, classify.shown + CLASSIFY_PAGE);
+  classify.shown += next.length;
+  for (const alert of next) list.append(classifyCard(alert, types.get(alert.alertType)?.label ?? alert.alertType));
+  updateClassifyCount();
+}
+
+function updateClassifyCount() {
+  const left = classify.pending.length;
+  el("sv-classify-count").textContent = `بانتظار التصنيف: ${left}`;
+  el("sv-classify-empty").hidden = left > 0;
+  el("sv-classify-more").hidden = classify.shown >= classify.pending.length;
+}
+
+function classifyCard(alert, label) {
+  const card = document.createElement("article");
+  card.className = "sv-case";
+  const head = document.createElement("div");
+  head.className = "sv-case__head";
+  const title = document.createElement("strong");
+  title.textContent = label;
+  const time = document.createElement("span");
+  time.textContent = formatDateTime(alert.occurredAt);
+  head.append(title, time);
+  const meta = document.createElement("p");
+  meta.className = "sv-case__meta";
+  meta.textContent = [alert.cameraNumber ? `كاميرا ${alert.cameraNumber}` : "", alert.location].filter(Boolean).join(" — ");
+  card.append(head, meta);
+  if (alert.details) {
+    const details = paragraph(alert.details);
+    details.className = "sv-case__details";
+    card.append(details);
+  }
+  const title2 = `${label} — ${formatDateTime(alert.occurredAt)}`;
+  if (alert.evidenceCount > 0) card.append(shotStrip(alert.id, title2, alert.evidenceCount).strip);
+  else card.append(button("عرض اللقطة", { onClick: () => showFrame(`/surveillance/alerts/${alert.id}/frame`, label) }));
+
+  const actions = document.createElement("div");
+  actions.className = "row row--wrap";
+  if (state.access.canReview) {
+    actions.append(
+      button("مهم", { className: "btn btn--primary btn--sm", onClick: (node) => submitClassify(alert, "confirmed", card, node) }),
+      button("غير مهم", { className: "btn btn--ghost btn--sm", onClick: (node) => submitClassify(alert, "dismissed", card, node) }),
+    );
+  } else {
+    actions.append(paragraph("التصنيف يحتاج صلاحية مراجعة التنبيهات."));
+  }
+  card.append(actions);
+  return card;
+}
+
+async function submitClassify(alert, decision, card, node) {
+  setBusy(node, true);
+  const res = await api(`/surveillance/alerts/${alert.id}/review`, {
+    method: "POST",
+    body: { decision, note: decision === "confirmed" ? "صنّفه المالك: مهم" : "صنّفه المالك: غير مهم" },
+  });
+  setBusy(node, false);
+  if (!res.ok) {
+    result(res.error, "error");
+    return;
+  }
+  card.remove();
+  const index = classify.pending.indexOf(alert);
+  if (index >= 0) {
+    classify.pending.splice(index, 1);
+    classify.shown = Math.max(0, classify.shown - 1);
+  }
+  classify.reviewed.push({ ...alert, status: decision });
+  if (!el("sv-classify-list").children.length) renderClassifyMore();
+  else updateClassifyCount();
+  renderClassifySummary();
+}
+
+/** لكل نوع: كم مرة صُنّف مهماً وكم مرة غير مهم — الأساس لضبط التنبيهات أو إيقاف نوع كثير الخطأ. */
+function renderClassifySummary() {
+  const box = el("sv-classify-summary");
+  box.textContent = "";
+  const types = new Map((state.meta?.alertTypes ?? []).map((t) => [t.key, t]));
+  const byType = new Map();
+  for (const alert of classify.reviewed) {
+    const entry = byType.get(alert.alertType) ?? { important: 0, not: 0 };
+    if (alert.status === "confirmed") entry.important += 1;
+    else entry.not += 1;
+    byType.set(alert.alertType, entry);
+  }
+  if (!byType.size) {
+    box.textContent = "لم تصنّف شيئاً بعد.";
+    return;
+  }
+  for (const [type, entry] of [...byType].sort((a, b) => b[1].important + b[1].not - (a[1].important + a[1].not))) {
+    const total = entry.important + entry.not;
+    const line = paragraph(
+      `${types.get(type)?.label ?? type}: مهم ${entry.important} · غير مهم ${entry.not} (${Math.round((entry.not / total) * 100)}٪ غير مهم)`,
+    );
+    box.append(line);
+  }
+}
+
 /* ── الطلبات وأحداث الكاشير ───────────────────────────────────── */
 
 async function refreshOrders() {
@@ -1322,6 +1460,7 @@ async function removeRecord(kind, id, after) {
 const TAB_LOADERS = {
   live: () => refreshLiveTab(branchId()),
   alerts: refreshAlerts,
+  classify: refreshClassify,
   discounts: () => refreshDiscounts(branchId(), day(), { canManage: state.access.canManage, showShots: showShotStrip }),
   orders: refreshOrders,
   waste: refreshWaste,
@@ -1393,6 +1532,7 @@ function wire() {
     if (tab.id === "sv-more") setMoreOpen(el("sv-more-tabs").hidden);
     else showTab(tab.dataset.sv);
   });
+  el("sv-classify-more").addEventListener("click", renderClassifyMore);
   el("sv-branch").addEventListener("change", async () => {
     await loadMeta();
     await refreshAll();

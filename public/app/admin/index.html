@@ -2433,6 +2433,7 @@
           <div class="tabs" role="tablist">
             <button class="tab is-active" type="button" data-sv="live">المراقبة المباشرة</button>
             <button class="tab" type="button" data-sv="alerts">التنبيهات</button>
+            <button class="tab" type="button" data-sv="classify">صنّف الصور</button>
             <button class="tab" type="button" data-sv="discounts">فواتير الخصم</button>
             <button class="tab" type="button" data-sv="cameras">الكاميرات والمناطق</button>
             <button class="tab" type="button" data-sv="people">المستلمون والتصعيد</button>
@@ -2470,6 +2471,25 @@
           الأخضر: وصل الطلب للطاولة. الأصفر: عملاء جالسون ينتظرون طلبهم. البرتقالي: طاولة تحتاج تنظيفاً. الأحمر
           الوامض: تجاوز المهلة وأُرسل تنبيه. اضغط على أي كاميرا لتكبيرها.
         </p>
+      </section>
+
+      <section class="card" data-sv-section="classify" hidden>
+        <div class="card__head">
+          <h3 class="card__title card__title--sm">صنّف الصور: مهم أو غير مهم</h3>
+          <span id="sv-classify-count" class="badge"></span>
+        </div>
+        <p class="hint">
+          كل بطاقة تنبيه بصورها من آخر 14 يوماً لم يُراجَع بعد. اضغط «مهم» إن كان يستحق التنبيه،
+          أو «غير مهم» إن كان خاطئاً أو لا يعنيك. اختيارك يُحفظ في مراجعة التنبيه، والملخّص أسفل
+          الصفحة يبيّن لكل نوع كم مرة قلت عنه مهم أو غير مهم.
+        </p>
+        <div id="sv-classify-list" class="sv-cases"></div>
+        <p id="sv-classify-empty" class="hint" hidden>لا توجد صور تنتظر التصنيف.</p>
+        <div class="row row--wrap">
+          <button id="sv-classify-more" class="btn btn--ghost btn--sm" type="button" hidden>عرض المزيد</button>
+        </div>
+        <h4 class="card__title card__title--sm">ملخّص تصنيفك حسب النوع</h4>
+        <div id="sv-classify-summary" class="hint"></div>
       </section>
 
       <section class="card" data-sv-section="alerts" hidden>
