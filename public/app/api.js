@@ -3,7 +3,7 @@
  */
 
 /** إصدار الواجهة المنشور — يُطابق `VERSION` في `sw.js` ويظهر في صفحة الطباعة. */
-export const APP_VERSION = "v61";
+export const APP_VERSION = "v62";
 
 export const TOKEN_KEY = "restaurant-hr.token";
 

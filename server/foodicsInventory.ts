@@ -14,7 +14,17 @@
 
 import { and, eq, inArray, isNull, like, lt, max, ne, sql } from "drizzle-orm";
 import { getDb } from "../db/index.js";
-import { branches, foodicsConsumptionDays, foodicsItemStock, foodicsStockDocs, inventoryItems, inventoryMovements, surveillanceSettings } from "../db/schema.js";
+import {
+  branches,
+  foodicsConsumptionDays,
+  foodicsItemStock,
+  foodicsStockDocs,
+  inventoryItems,
+  inventoryMovements,
+  supplierReceipts,
+  surveillanceAlerts,
+  surveillanceSettings,
+} from "../db/schema.js";
 import { FoodicsError, foodicsCredentials, foodicsGet, foodicsList, num, pick, when, type Json } from "./foodics.js";
 import { businessDateNow } from "./dayClose.js";
 import { financeStartDate } from "./financeStart.js";
@@ -899,8 +909,11 @@ async function remindUnconfirmed(branch: BranchRow): Promise<number> {
       ),
     )
     .limit(20);
+  const matched = await matchedDocIds(branch.id);
   for (const d of due) {
     await db.update(foodicsStockDocs).set({ remindedAt: new Date() }).where(eq(foodicsStockDocs.id, d.id));
+    // مستند طابقه استلام مورد مصوَّر معتمد: الوصول موثَّق، فلا تنبيه
+    if (matched.has(d.id)) continue;
     await createAlert({
       branchId: branch.id,
       alertType: "receipt_not_confirmed",
@@ -912,7 +925,54 @@ async function remindUnconfirmed(branch: BranchRow): Promise<number> {
       sourceRef: `receipt-unconfirmed:${d.id}`,
     }).catch((error) => console.error("[inventory] تنبيه عدم تأكيد الاستلام:", error));
   }
+  await closeMatchedReminders(branch.id, matched).catch((error) => console.error("[inventory] إغلاق تنبيهات الاستلام المطابَق:", error));
   return due.length;
+}
+
+/** مستندات فوديكس التي طابقها استلام مورد مصوَّر معتمد. */
+async function matchedDocIds(branchId: number): Promise<Set<number>> {
+  const rows = await getDb()
+    .select({ docId: supplierReceipts.foodicsDocId })
+    .from(supplierReceipts)
+    .where(and(eq(supplierReceipts.branchId, branchId), sql`${supplierReceipts.foodicsDocId} is not null`));
+  return new Set(rows.map((row) => row.docId).filter((id): id is number => id !== null));
+}
+
+/**
+ * تنبيهات «استلام في فوديكس لم يؤكّده أحد» المفتوحة تُغلق آلياً حين تتم المطابقة:
+ * المستند طابقه استلام مصوَّر، أو أكّده أحد بعد التنبيه.
+ */
+async function closeMatchedReminders(branchId: number, matched: Set<number>): Promise<number> {
+  const db = getDb();
+  const open = await db
+    .select({ id: surveillanceAlerts.id, sourceRef: surveillanceAlerts.sourceRef })
+    .from(surveillanceAlerts)
+    .where(
+      and(
+        eq(surveillanceAlerts.branchId, branchId),
+        eq(surveillanceAlerts.alertType, "receipt_not_confirmed"),
+        inArray(surveillanceAlerts.status, ["open", "needs_review"]),
+      ),
+    )
+    .limit(200);
+  const docOf = new Map<number, number>();
+  for (const alert of open) {
+    const docId = Number((alert.sourceRef ?? "").split("receipt-unconfirmed:")[1]);
+    if (Number.isInteger(docId) && docId > 0) docOf.set(alert.id, docId);
+  }
+  if (!docOf.size) return 0;
+  const docs = await db
+    .select({ id: foodicsStockDocs.id, confirmStatus: foodicsStockDocs.confirmStatus })
+    .from(foodicsStockDocs)
+    .where(inArray(foodicsStockDocs.id, [...new Set(docOf.values())]));
+  const settled = new Set(docs.filter((d) => d.confirmStatus !== "awaiting" || matched.has(d.id)).map((d) => d.id));
+  const closing = [...docOf].filter(([, docId]) => settled.has(docId)).map(([alertId]) => alertId);
+  if (!closing.length) return 0;
+  await db
+    .update(surveillanceAlerts)
+    .set({ status: "dismissed", reviewNote: "أُغلق آلياً: تمت مطابقة الاستلام أو تأكيده", reviewedAt: new Date(), updatedAt: new Date() })
+    .where(inArray(surveillanceAlerts.id, closing));
+  return closing.length;
 }
 
 /* ══ القراءة للشاشات ══════════════════════════════════════════════ */

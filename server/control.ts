@@ -90,7 +90,8 @@ export const ROUTES: Record<string, Route> = {
   price_change: { first: "owner", escalate: false, anyAge: true },
   waste_over_limit: { first: "owner", escalate: false, anyAge: true },
   waste_not_reviewed: { first: "manager", escalate: true, anyAge: true, zone: "kitchen" },
-  receipt_not_confirmed: { first: "manager", escalate: true, anyAge: true, zone: "warehouse" },
+  // غير مهم عند المالك: يبقى لمدير الفرع فقط بلا تصعيد، ويُغلق آلياً عند المطابقة
+  receipt_not_confirmed: { first: "manager", escalate: false, anyAge: true, zone: "warehouse" },
   receipt_pending_approval: { first: "manager", escalate: true, anyAge: true, zone: "warehouse" },
   // تقفيل اليوم → مدير الفرع ثم المالك إن لم يؤكّد الاستلام
   cashier_not_closed: { first: "manager", escalate: true, anyAge: true, zone: "cashier" },

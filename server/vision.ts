@@ -135,10 +135,12 @@ export async function fetchSnapshot(
 
 /** الملاحظات التي يبحث عنها النموذج في كل منطقة. */
 const ZONE_FINDINGS: Record<string, string[]> = {
-  dining: ["customer_waiting_unserved", "dirty_table", "staff_phone", "staff_gathering", "customer_dispute", "hygiene_violation"],
-  entrance: ["customer_waiting_unserved", "long_queue", "customer_dispute", "staff_gathering", "goods_carried_out"],
+  // customer_dispute («نقاش أو ارتفاع صوت مع عميل») أُوقف بطلب المالك: الصورة لا تسمع الصوت،
+  // فكان نحو 90٪ من تنبيهاته خاطئاً. شكاوى العملاء تصل من رمز الطاولة وتقييمات قوقل.
+  dining: ["customer_waiting_unserved", "dirty_table", "staff_phone", "staff_gathering", "hygiene_violation"],
+  entrance: ["customer_waiting_unserved", "long_queue", "staff_gathering", "goods_carried_out"],
   kitchen: ["hygiene_violation", "staff_phone", "staff_gathering", "station_unattended", "food_waste", "fridge_door_open"],
-  cashier: ["drawer_open_unattended", "long_queue", "staff_phone", "station_unattended", "customer_waiting_unserved", "customer_dispute"],
+  cashier: ["drawer_open_unattended", "long_queue", "staff_phone", "station_unattended", "customer_waiting_unserved"],
   warehouse: ["person_in_storage", "goods_carried_out", "food_waste"],
   fridge: ["person_in_storage", "goods_carried_out", "food_waste", "fridge_door_open"],
   back_door: ["person_in_storage", "goods_carried_out"],
