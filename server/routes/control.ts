@@ -673,7 +673,8 @@ controlRouter.get("/control/edge/config", async (req: Request, res: Response) =>
   const branch = await edgeBranch(req, res, req.query.branchCode);
   if (!branch) return;
   await touchEdge(branch.id);
-  res.json({ ok: true, serverTime: new Date().toISOString(), ...(await edgeConfig(branch)) });
+  const caps = String(req.query.caps ?? "").split(",").map((cap) => cap.trim()).filter(Boolean).slice(0, 10);
+  res.json({ ok: true, serverTime: new Date().toISOString(), ...(await edgeConfig(branch, caps)) });
 });
 
 controlRouter.post("/control/edge/events", async (req: Request, res: Response) => {

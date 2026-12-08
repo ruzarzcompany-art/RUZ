@@ -17,7 +17,7 @@ const COLORS = {
   ok: "#6fa8dc",
   alert: "#e5483a",
 };
-const KIND_NAMES = { table: "طاولة", queue: "الطابور", door: "الباب", restricted: "منطقة محظورة" };
+const KIND_NAMES = { table: "طاولة", queue: "الطابور", door: "الباب", restricted: "منطقة محظورة", drawer: "درج الكاشير" };
 
 const state = {
   branchId: null,

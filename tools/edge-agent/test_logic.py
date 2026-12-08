@@ -2,6 +2,7 @@
 
 from logic import (
     DoorCounter,
+    DrawerWatcher,
     EvidenceQueue,
     FrameHistory,
     TableConfig,
@@ -287,6 +288,25 @@ def test_evidence_queue_runs_each_job_once():
     jobs.forget(2)  # أخفقت كلياً ← تُقبل إن أعادها الخادم
     assert jobs.offer([{"id": 2}]) == 1
     assert jobs.offer(None) == 0
+
+
+def test_drawer_watcher_fires_once_then_rearms():
+    watcher = DrawerWatcher(7, hold_seconds=0.9, rearm_seconds=120.0)
+    # لمحة حركة قصيرة لا تكفي
+    assert watcher.update(1000.0, True) == []
+    assert watcher.update(1000.5, False) == []
+    # حركة متصلة ثانية واحدة ← حدث واحد بلقطة
+    assert watcher.update(1001.0, True) == []
+    assert watcher.update(1001.5, True) == []
+    fired = watcher.update(1002.0, True)
+    assert [e["type"] for e in fired] == ["drawer_activity"] and fired[0]["zoneId"] == 7 and fired[0]["wantImage"]
+    assert fired[0]["seconds"] >= 1
+    # الحركة مستمرة: لا حدث جديد قبل انتهاء المهلة
+    assert watcher.update(1010.0, True) == []
+    assert watcher.update(1100.0, True) == []
+    # بعد المهلة والحركة ما زالت مستمرة ← حدث جديد
+    assert len(watcher.update(1123.0, True)) == 1
+    assert watcher.live(1123.0)["alert"] is False
 
 
 if __name__ == "__main__":
