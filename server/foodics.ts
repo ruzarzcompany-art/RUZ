@@ -23,6 +23,7 @@
 import { and, asc, eq, gte, inArray, like, lt, lte, ne, sql } from "drizzle-orm";
 import { getDb } from "../db/index.js";
 import {
+  attendanceLogs,
   branches,
   cashExpenses,
   cashierClosings,
@@ -694,6 +695,73 @@ async function checkSalesGap(branch: BranchRow, date: string, tolerance: number,
   stats.alerts.push(result.id);
 }
 
+/** وجبات الموظف المسموحة في اليوم (قرار المالك: وجبتان لكل موظف). */
+export const STAFF_MEALS_PER_EMPLOYEE = 2;
+
+/** فاتورة مغلقة مخصومة بالكامل (إجماليها صفر وعليها خصم) = وجبة موظف. */
+export function isStaffMeal(order: { state: string; total: number; discount: number }): boolean {
+  return order.state === "closed" && order.discount > 0 && order.total <= 0.01;
+}
+
+/**
+ * وجبات الموظفين: تُعدّ فواتير الخصم الكامل في اليوم وتُقارن بالمسموح
+ * (وجبتان × عدد من حضّروا ذلك اليوم). التجاوز يصل المالك بعدد الوجبات وأرقام فواتيرها.
+ * لا حكم إن لم يُسجَّل حضور في اليوم (لا أساس للمقارنة).
+ */
+async function checkStaffMeals(branch: BranchRow, date: string, stats: SyncStats) {
+  const db = getDb();
+  const orders = await db
+    .select({
+      reference: foodicsOrders.reference,
+      state: foodicsOrders.state,
+      total: foodicsOrders.total,
+      discount: foodicsOrders.discount,
+      creatorName: foodicsOrders.creatorName,
+      cashierEmployeeId: foodicsOrders.cashierEmployeeId,
+    })
+    .from(foodicsOrders)
+    .where(and(eq(foodicsOrders.branchId, branch.id), eq(foodicsOrders.businessDate, date), sql`${foodicsOrders.discount} > 0`));
+  const meals = orders.filter(isStaffMeal);
+  if (!meals.length) return;
+  const { start, end } = dayRange(date, branch.timezone);
+  const [present] = await db
+    .select({ count: sql<number>`count(distinct ${attendanceLogs.employeeId})` })
+    .from(attendanceLogs)
+    .where(
+      and(
+        eq(attendanceLogs.branchId, branch.id),
+        eq(attendanceLogs.type, "check_in"),
+        ne(attendanceLogs.status, "rejected"),
+        gte(attendanceLogs.serverTime, start),
+        lt(attendanceLogs.serverTime, end),
+      ),
+    );
+  const staff = Number(present?.count ?? 0);
+  if (!staff) return;
+  const allowed = staff * STAFF_MEALS_PER_EMPLOYEE;
+  if (meals.length <= allowed) return;
+  const byCashier = new Map<string, number>();
+  for (const meal of meals) byCashier.set(meal.creatorName || "غير معروف", (byCashier.get(meal.creatorName || "غير معروف") ?? 0) + 1);
+  const value = round2(meals.reduce((sum, meal) => sum + meal.discount, 0));
+  const result = await createAlert({
+    branchId: branch.id,
+    alertType: "staff_meals_over",
+    occurredAt: new Date(),
+    location: "الكاشير",
+    employeeIds: [...new Set(meals.map((m) => m.cashierEmployeeId).filter((id): id is number => Boolean(id)))],
+    confidence: "high",
+    details:
+      `يوم ${date}: ${meals.length} وجبة موظف (فواتير خصم كامل) بقيمة ${value} ريال، والمسموح ${allowed} ` +
+      `(${STAFF_MEALS_PER_EMPLOYEE} × ${staff} موظف حضّروا) — زيادة ${meals.length - allowed}. ` +
+      `سجّلها: ${[...byCashier].map(([name, count]) => `${name} ${count}`).join("، ")}. ` +
+      `الفواتير: ${meals.map((m) => `#${m.reference}`).slice(-12).join("، ")}.`,
+    source: "auto",
+    // تنبيه واحد لكل زيادة جديدة في اليوم، لا لكل مزامنة
+    sourceRef: `staff-meals:${date}:${meals.length}`,
+  });
+  if (!result.duplicate) stats.alerts.push(result.id);
+}
+
 export async function inventoryTriple(branchId: number, date: string, timeZone: string) {
   const db = getDb();
   const { start, end } = dayRange(date, timeZone);
@@ -833,6 +901,11 @@ export async function syncBranch(branch: BranchRow, options: { force?: boolean; 
       stats.notes.push(`الهدر: ${(error as Error).message}`);
     }
     await matchDrawerEvents(branch, { ...settings, foodicsMatchMinutes: row?.foodicsMatchMinutes ?? 3 }, now, stats);
+    try {
+      await checkStaffMeals(branch, isoDateInZone(now, safeTimeZone(branch.timezone)), stats);
+    } catch (error) {
+      stats.notes.push(`وجبات الموظفين: ${(error as Error).message}`);
+    }
 
     // المبيعات والهدر تُطابق للأيام المنتهية فقط (أمس وما قبله بيومين)
     const tz = safeTimeZone(branch.timezone);
