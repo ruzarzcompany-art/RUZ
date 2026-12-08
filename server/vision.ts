@@ -989,15 +989,33 @@ export async function agentJobs(branchCode: string | null) {
     }));
 }
 
+/** أقصى مدة تبقى فيها كاميرا ساكنة بلا تحليل: فحص دوري يلتقط ما لا يُرى كحركة. */
+export const IDLE_MAX_GAP_MS = 30 * 60_000;
+/** مناطق تُحلَّل في موعدها دائماً ولو بدت ساكنة: حركة اليد عند الدرج أصغر من أن تُعدّ تغيّراً. */
+const IDLE_EXEMPT_ZONES = new Set(["cashier"]);
+
+/**
+ * توفير التكلفة: جهاز التحليل يقارن اللقطة بآخر لقطة حُلّلت ويخبرنا إن تغيّر المشهد.
+ * مشهد لم يتغيّر = لا جديد يُحلَّل، فلا تُصرف عليه لقطة مدفوعة. الجهاز القديم لا يرسل
+ * الإشارة (changed غير معرّف) فيبقى السلوك كما كان.
+ */
+export function idleSkip(camera: Pick<CameraRow, "zone" | "lastAnalysisAt">, now: Date, changed?: boolean): boolean {
+  if (changed !== false) return false;
+  if (IDLE_EXEMPT_ZONES.has(camera.zone)) return false;
+  if (!camera.lastAnalysisAt) return false;
+  return now.getTime() - camera.lastAnalysisAt.getTime() < IDLE_MAX_GAP_MS;
+}
+
 /**
  * لقطة وصلت من جهاز التحليل في المطعم: إن كانت الكاميرا مفعّلة للكشف الآلي وحان
  * موعد تحليلها (وضمن حدود التكلفة) تُحلَّل بها مباشرة، فلا حاجة لجهاز ربط آخر.
  * الحجز الذرّي يمنع تحليل الكاميرا نفسها مرتين حين تتوالى اللقطات.
  */
-export async function analysePreviewIfDue(camera: CameraRow, branch: BranchRow, image: Buffer): Promise<boolean> {
+export async function analysePreviewIfDue(camera: CameraRow, branch: BranchRow, image: Buffer, changed?: boolean): Promise<boolean> {
   if (!camera.isActive || !camera.autoDetect || camera.connectionMode !== "agent") return false;
   const now = new Date();
   if (!isDue(camera, now)) return false;
+  if (idleSkip(camera, now, changed)) return false;
   const { allowed } = await applyCostControls([{ camera, branch }], now);
   if (allowed.length === 0) return false;
   const dueBefore = new Date(now.getTime() - camera.intervalMinutes * 60_000 + 20_000);
