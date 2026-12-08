@@ -55,6 +55,7 @@ import {
   MONTH_STATUS_LABELS,
   PROVIDER_TYPES,
   aggregateMonthlySales,
+  cashRefundOf,
   commissionRateOf,
   decisionOutcome,
   invoiceTotal,
@@ -1339,6 +1340,10 @@ export interface MonthlySummary {
   to: string;
   openingBalance: number;
   cashSalesTotal: number;
+  /** الرجيع النقدي للشهر — يُطرح من النقدي قبل الصافي */
+  cashRefundsTotal: number;
+  /** النقد بدون الرجيع = النقدي − الرجيع النقدي */
+  netCashSalesTotal: number;
   totalSalesTotal: number;
   expensesTotal: number;
   purchasesTotal: number;
@@ -1353,6 +1358,7 @@ export interface MonthlySummary {
   days: Array<{
     businessDate: string;
     cashSales: number;
+    cashRefunds: number;
     expenses: number;
     remainingCash: number;
   }>;
@@ -1375,6 +1381,9 @@ async function monthlySummaryFor(
       businessDate: cashierClosings.businessDate,
       cashSales: cashierClosings.cashSales,
       totalSales: cashierClosings.totalSales,
+      openingFloat: cashierClosings.openingFloat,
+      expenses: cashierClosings.expenses,
+      expectedCash: cashierClosings.expectedCash,
     })
     .from(cashierClosings)
     .where(
@@ -1430,6 +1439,8 @@ async function monthlySummaryFor(
 
   const openingBalance = await openingBalanceFor(branchId, year, month);
   const cashSalesTotal = sumBy(closingRows, (row) => row.cashSales);
+  // الرجيع النقدي خرج من الدرج فعلاً فلا يُعدّ نقداً موجوداً: يُطرح من الصافي
+  const cashRefundsTotal = sumBy(closingRows, (row) => cashRefundOf(row));
   const expensesTotal = sumBy(expenseRows, (row) => row.amount);
 
   const dayKeys = [
@@ -1448,11 +1459,16 @@ async function monthlySummaryFor(
       expenseRows.filter((row) => row.businessDate === businessDate),
       (row) => row.amount,
     );
+    const dayRefunds = sumBy(
+      closingRows.filter((row) => row.businessDate === businessDate),
+      (row) => cashRefundOf(row),
+    );
     return {
       businessDate,
       cashSales: dayCash,
+      cashRefunds: dayRefunds,
       expenses: dayExpenses,
-      remainingCash: remainingCash(dayCash, dayExpenses),
+      remainingCash: remainingCash(round2(dayCash - dayRefunds), dayExpenses),
     };
   });
 
@@ -1465,6 +1481,8 @@ async function monthlySummaryFor(
     to,
     openingBalance,
     cashSalesTotal,
+    cashRefundsTotal,
+    netCashSalesTotal: round2(cashSalesTotal - cashRefundsTotal),
     totalSalesTotal: sumBy(closingRows, (row) => row.totalSales),
     expensesTotal,
     purchasesTotal: sumBy(
@@ -1478,7 +1496,12 @@ async function monthlySummaryFor(
     settlementsReceived: sumBy(settlementRows, (row) => row.receivedAmount),
     commissionTotal: sumBy(settlementRows, (row) => row.commissionAmount),
     vatTotal: sumBy(settlementRows, (row) => row.vatAmount),
-    netAmount: monthlyNet({ openingBalance, cashSalesTotal, expensesTotal }),
+    netAmount: monthlyNet({
+      openingBalance,
+      cashSalesTotal,
+      cashRefundsTotal,
+      expensesTotal,
+    }),
     closingsCount: closingRows.length,
     expensesCount: expenseRows.length,
     settlementsCount: settlementRows.length,
@@ -3441,6 +3464,111 @@ async function notifySummary(options: {
   }
 }
 
+/** نص إشعار الإقفال — مصدر واحد للتجهيز ولتصحيح الملخّص المعلّق. */
+function monthCloseBody(summary: MonthlySummary): string {
+  return (
+    "الإجمالي النقدي " +
+    String(summary.cashSalesTotal) +
+    " — الرجيع النقدي " +
+    String(summary.cashRefundsTotal) +
+    " — المصاريف " +
+    String(summary.expensesTotal) +
+    " — الصافي " +
+    String(summary.netAmount) +
+    ". الشهر بانتظار قرارك: اعتماد الترحيل أو تصفير."
+  );
+}
+
+/** الرجيع النقدي المحفوظ في ملخّص الإقفال (الملخّصات الأقدم بلا هذا الحقل). */
+function storedCashRefunds(summaryJson: string): number | null {
+  try {
+    const value = (JSON.parse(summaryJson) as { cashRefundsTotal?: unknown })
+      .cashRefundsTotal;
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * يعيد حساب ملخّص شهر ما زال «بانتظار الاعتماد» إن اختلف رقمه عن الحساب
+ * الحالي (مثل ملخّص جُهّز قبل طرح الرجيع النقدي من الصافي)، ويصحّح إشعاره.
+ * الشهر المقفل بقرار لا يُمسّ أبداً.
+ */
+async function refreshPendingMonth(
+  row: typeof monthlyCashClosings.$inferSelect,
+  actorEmployeeId: number | null,
+  ipAddress = "",
+): Promise<typeof monthlyCashClosings.$inferSelect> {
+  if (row.status !== "pending_approval") return row;
+  const summary = await monthlySummaryFor(
+    row.branchId,
+    row.periodYear,
+    row.periodMonth,
+  );
+  const same =
+    round2(row.netAmount) === summary.netAmount &&
+    round2(row.cashSalesTotal) === summary.cashSalesTotal &&
+    round2(row.expensesTotal) === summary.expensesTotal &&
+    round2(row.openingBalance) === summary.openingBalance &&
+    storedCashRefunds(row.summaryJson) === summary.cashRefundsTotal;
+  if (same) return row;
+
+  const db = getDb();
+  const [updated] = await db
+    .update(monthlyCashClosings)
+    .set({
+      openingBalance: summary.openingBalance,
+      cashSalesTotal: summary.cashSalesTotal,
+      expensesTotal: summary.expensesTotal,
+      settlementsReceived: summary.settlementsReceived,
+      commissionTotal: summary.commissionTotal,
+      vatTotal: summary.vatTotal,
+      netAmount: summary.netAmount,
+      summaryJson: JSON.stringify(summary),
+    })
+    .where(
+      and(
+        eq(monthlyCashClosings.id, row.id),
+        eq(monthlyCashClosings.status, "pending_approval"),
+      ),
+    )
+    .returning();
+  if (!updated) return row;
+
+  await db
+    .update(cashNotifications)
+    .set({ body: monthCloseBody(summary), isRead: false, readAt: null })
+    .where(
+      and(
+        eq(cashNotifications.kind, "month_close_ready"),
+        eq(cashNotifications.refType, "monthly_cash_closings"),
+        eq(cashNotifications.refId, row.id),
+      ),
+    );
+
+  await recordAudit({
+    actorEmployeeId,
+    action: "month.recalculate",
+    entityType: "monthly_cash_closings",
+    entityId: row.id,
+    before: row,
+    after: updated,
+    reason:
+      "تصحيح ملخّص إقفال " +
+      summary.monthKey +
+      ": الصافي من " +
+      String(row.netAmount) +
+      " إلى " +
+      String(summary.netAmount) +
+      " (الرجيع النقدي " +
+      String(summary.cashRefundsTotal) +
+      ")",
+    ipAddress,
+  });
+  return updated;
+}
+
 /**
  * يجهّز ملخّص إقفال شهر إن لم يكن مجهّزاً.
  *
@@ -3532,14 +3660,7 @@ async function ensureMonthPrepared(options: {
     await notifySummary({
       kind: "month_close_ready",
       title: "ملخّص إقفال شهر " + summary.monthKey + " جاهز للاعتماد",
-      body:
-        "الإجمالي النقدي " +
-        String(summary.cashSalesTotal) +
-        " — المصاريف " +
-        String(summary.expensesTotal) +
-        " — الصافي " +
-        String(summary.netAmount) +
-        ". الشهر بانتظار قرارك: اعتماد الترحيل أو تصفير.",
+      body: monthCloseBody(summary),
       refId: saved.id,
     });
   }
@@ -3591,7 +3712,7 @@ financeRouter.get(
       if (result.created) prepared += 1;
     }
 
-    const rows = await db
+    const storedRows = await db
       .select()
       .from(monthlyCashClosings)
       .where(
@@ -3601,6 +3722,12 @@ financeRouter.get(
         ),
       )
       .orderBy(desc(monthlyCashClosings.periodMonth));
+
+    // الملخّص المعلّق يُصحَّح على الحساب الحالي قبل عرضه، فلا يُعتمد رقم قديم
+    const rows = [];
+    for (const stored of storedRows) {
+      rows.push(await refreshPendingMonth(stored, actor.id, clientIp(req)));
+    }
 
     const canCarry = await hasAnyPermission(req, [PERMISSIONS.monthlyCarryForward]);
     const canReset = await hasAnyPermission(req, [PERMISSIONS.monthlyReset]);
@@ -3612,6 +3739,7 @@ financeRouter.get(
       prepared,
       closings: rows.map((row) => ({
         ...row,
+        cashRefundsTotal: storedCashRefunds(row.summaryJson),
         monthKey: monthKeyOf(row.periodYear, row.periodMonth),
         statusLabel: MONTH_STATUS_LABELS[row.status] ?? row.status,
       })),
@@ -3733,16 +3861,19 @@ financeRouter.post(
       return;
     }
 
-    const [before] = await db
+    const [stored] = await db
       .select()
       .from(monthlyCashClosings)
       .where(eq(monthlyCashClosings.id, id))
       .limit(1);
 
-    if (!before) {
+    if (!stored) {
       res.status(404).json({ ok: false, error: "ملخّص الإقفال غير موجود" });
       return;
     }
+
+    // القرار يُبنى على الصافي المصحَّح لا على رقم جُهّز بحساب أقدم
+    const before = await refreshPendingMonth(stored, actor.id, clientIp(req));
 
     const timezone = await branchTimezone(before.branchId);
     const today = isoDateInZone(new Date(), timezone);

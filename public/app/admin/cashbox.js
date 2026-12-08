@@ -1162,6 +1162,9 @@ export async function loadMonthClosings() {
         closing.monthKey,
         formatMoney(closing.openingBalance),
         formatMoney(closing.cashSalesTotal),
+        closing.cashRefundsTotal === null || closing.cashRefundsTotal === undefined
+          ? "—"
+          : formatMoney(closing.cashRefundsTotal),
         formatMoney(closing.expensesTotal),
         moneyCell(closing.netAmount, true),
         formatMoney(closing.carriedAmount),
