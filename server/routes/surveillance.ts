@@ -237,6 +237,14 @@ export const ALERT_TYPES: Record<string, AlertTypeSpec> = {
     severity: 1,
     action: "إغلاق الباب فوراً، وفحص حرارة الأصناف، وتحديد من تركه مفتوحاً.",
   },
+  staff_meals_over: {
+    label: "وجبات الموظفين تجاوزت المسموح",
+    role: "gm",
+    urgent: false,
+    suspicion: true,
+    severity: 2,
+    action: "مراجعة فواتير الخصم الكامل لهذا اليوم ولقطاتها في «فواتير الخصم»، وتحديد من أخذ الوجبة الزائدة.",
+  },
   sales_gap: {
     label: "فرق بين تقفيل الكاشير ومبيعات فوديكس",
     role: "gm",

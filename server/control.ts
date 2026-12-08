@@ -84,6 +84,7 @@ export const ROUTES: Record<string, Route> = {
   warehouse_exit: { first: "owner", escalate: false },
   warehouse_off_hours: { first: "owner", escalate: false },
   sales_gap: { first: "owner", escalate: false, anyAge: true },
+  staff_meals_over: { first: "owner", escalate: false, anyAge: true },
   waste_gap: { first: "owner", escalate: false, anyAge: true },
   cash_difference: { first: "owner", escalate: false, anyAge: true },
   receipt_mismatch: { first: "owner", escalate: false, anyAge: true },
