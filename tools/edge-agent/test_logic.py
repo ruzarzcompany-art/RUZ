@@ -9,6 +9,7 @@ from logic import (
     TableTracker,
     assign_to_tables,
     channel_for,
+    boxes_at_tables,
     expand_polygon,
     extra_channels,
     intrusion_tracker,
@@ -307,6 +308,45 @@ def test_drawer_watcher_fires_once_then_rearms():
     # بعد المهلة والحركة ما زالت مستمرة ← حدث جديد
     assert len(watcher.update(1123.0, True)) == 1
     assert watcher.live(1123.0)["alert"] is False
+
+
+def test_boxes_at_tables_keeps_each_person_at_one_table():
+    square = [(0.4, 0.4), (0.6, 0.4), (0.6, 0.6), (0.4, 0.6)]
+    tables = {1: expand_polygon(square, 2.0), 2: expand_polygon([(0.7, 0.4), (0.9, 0.4), (0.9, 0.6), (0.7, 0.6)], 2.0)}
+    near_one = (0.45, 0.3, 0.55, 0.6)
+    near_two = (0.75, 0.3, 0.85, 0.6)
+    far = (0.0, 0.0, 0.05, 0.1)
+    found = boxes_at_tables([near_one, near_two, far], tables)
+    assert found == {1: [near_one], 2: [near_two]}, found
+
+
+def test_unclear_final_does_not_alert_and_is_retaken():
+    table = TableTracker(4, "4", TableConfig(wait_seconds=600))
+    events, now = run(table, [(620, 2)])
+    final = events[2][1]
+    table.on_order_verdict(final["since"], final["seconds"], "unclear")
+    assert table.live(now)["alert"] is False
+    # تُعاد اللقطة بعد دقيقتين، ولا تُعاد أكثر من مرتين
+    again, now = run(table, [(130, 2)], start=now)
+    assert checks(again) == [(again[0][0], "final")], again
+    table.on_order_verdict(again[0][1]["since"], again[0][1]["seconds"], "unclear")
+    third, now = run(table, [(130, 2)], start=now)
+    assert len(checks(third)) == 1, third
+    table.on_order_verdict(third[0][1]["since"], third[0][1]["seconds"], "unclear")
+    more, now = run(table, [(600, 2)], start=now)
+    assert more == [], more
+
+
+def test_served_on_retake_clears_wait():
+    table = TableTracker(4, "4", TableConfig(wait_seconds=600))
+    events, now = run(table, [(620, 2)])
+    final = events[2][1]
+    table.on_order_verdict(final["since"], final["seconds"], "unclear")
+    again, now = run(table, [(130, 2)], start=now)
+    table.on_order_verdict(again[0][1]["since"], again[0][1]["seconds"], "served")
+    assert table.live(now)["state"] == "served"
+    more, _ = run(table, [(400, 2)], start=now)
+    assert more == [], more
 
 
 if __name__ == "__main__":
