@@ -66,9 +66,9 @@ def foot_anchor(box: Box) -> Point:
     return ((x1 + x2) / 2, y2)
 
 
-def assign_to_tables(boxes: list[Box], tables: dict[int, list[Point]]) -> dict[int, int]:
-    """يعدّ الأشخاص عند كل طاولة. الشخص يُحسب لطاولة واحدة فقط: الأقرب مركزاً."""
-    counts = {zone_id: 0 for zone_id in tables}
+def boxes_at_tables(boxes: list[Box], tables: dict[int, list[Point]]) -> dict[int, list[Box]]:
+    """مربعات الأشخاص عند كل طاولة. الشخص يُحسب لطاولة واحدة فقط: الأقرب مركزاً."""
+    seated: dict[int, list[Box]] = {zone_id: [] for zone_id in tables}
     centers = {zone_id: centroid(polygon) for zone_id, polygon in tables.items()}
     for box in boxes:
         x, y = seat_anchor(box)
@@ -82,8 +82,13 @@ def assign_to_tables(boxes: list[Box], tables: dict[int, list[Point]]) -> dict[i
             if best is None or distance < best_distance:
                 best, best_distance = zone_id, distance
         if best is not None:
-            counts[best] += 1
-    return counts
+            seated[best].append(box)
+    return seated
+
+
+def assign_to_tables(boxes: list[Box], tables: dict[int, list[Point]]) -> dict[int, int]:
+    """يعدّ الأشخاص عند كل طاولة."""
+    return {zone_id: len(found) for zone_id, found in boxes_at_tables(boxes, tables).items()}
 
 
 def count_in_polygon(boxes: list[Box], polygon: list[Point]) -> int:
@@ -123,6 +128,8 @@ class TableConfig:
     settle_seconds: float = 10.0  # انتظار بعد ابتعاد الموظف قبل تصوير الطاولة
     max_checks: int = 3  # أقصى عدد لقطات تحقق لكل جلسة (يضبط التكلفة)
     recheck_seconds: float = 180.0  # إعادة التحقق إن بقيت متسخة ولم يقترب أحد
+    order_recheck_seconds: float = 120.0  # إعادة لقطة الطلب إن كانت النهائية غير واضحة
+    order_rechecks: int = 2  # أقصى عدد إعادات للقطة الطلب غير الواضحة
 
 
 class TableTracker:
@@ -152,6 +159,9 @@ class TableTracker:
         self.mid_sent = False
         self.final_sent = False
         self.late = False
+        # اللقطة النهائية غير الواضحة لا تُنبّه: تُعاد بعد قليل حتى يُرى الطعام أو غيابه
+        self.order_rechecks = 0
+        self.order_recheck_at: float | None = None
         # بعد المغادرة
         self.checks = 0
         self.check_pending = False
@@ -199,6 +209,9 @@ class TableTracker:
         elif not self.mid_sent and waited >= mid:
             self.mid_sent = True
             stage = "mid"
+        elif self.final_sent and self.order_recheck_at is not None and now >= self.order_recheck_at:
+            self.order_recheck_at = None
+            stage = "final"
         if stage is None:
             return []
         return [
@@ -222,8 +235,19 @@ class TableTracker:
             if self.served_seconds is None:
                 self.served_seconds = int(seconds)
             self.late = False
+            self.order_recheck_at = None
         elif verdict == "late":
             self.late = True
+            self.order_recheck_at = None
+        elif (
+            verdict == "unclear"
+            and self.final_sent
+            and seconds >= self.config.wait_seconds
+            and self.order_rechecks < self.config.order_rechecks
+        ):
+            # لم يتبيّن هل على الطاولة طعام: لا تنبيه، وتُعاد اللقطة بعد دقيقتين
+            self.order_rechecks += 1
+            self.order_recheck_at = self.seated_at + seconds + self.config.order_recheck_seconds
 
     # ── التحديث ──
 

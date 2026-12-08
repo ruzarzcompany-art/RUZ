@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
 
 import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 
 from logic import (  # noqa: E402
     DoorCounter,
@@ -43,7 +44,7 @@ from logic import (  # noqa: E402
     FrameHistory,
     TableConfig,
     TableTracker,
-    assign_to_tables,
+    boxes_at_tables,
     bounds,
     channel_for,
     count_in_polygon,
@@ -300,6 +301,39 @@ def patch_moving(previous, current) -> bool:
     return float((cv2.absdiff(previous, current) > DRAWER_PIXEL_DELTA).mean()) >= DRAWER_MOVING_FRACTION
 
 
+MARK_RED = (40, 40, 235)  # BGR
+MARK_YELLOW = (0, 220, 255)
+
+
+def mark_table(frame, polygon, people: list, label: str):
+    """نسخة من الإطار عليها إطار أحمر حول الطاولة المتأخرة ورقمها ومدة الانتظار، ومربع
+    أصفر حول كل جالس عليها — ليُعرف في صورة التنبيه أي طاولة وأي عميل. الإطار الأصلي
+    لا يُمسّ (القصّ الذي يتحقق منه الخادم يبقى بلا رسم)."""
+    marked = frame.copy()
+    height, width = marked.shape[:2]
+    thick = max(2, round(width / 480))
+    points = np.array([[int(x * width), int(y * height)] for x, y in polygon], dtype=np.int32)
+    cv2.polylines(marked, [points], True, MARK_RED, thick)
+    for x1, y1, x2, y2 in people:
+        cv2.rectangle(marked, (int(x1 * width), int(y1 * height)), (int(x2 * width), int(y2 * height)), MARK_YELLOW, thick)
+    if label:
+        scale = max(0.5, width / 1400)
+        (text_w, text_h), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        left = max(0, min(int(points[:, 0].min()), width - text_w - 8))
+        top = int(points[:, 1].min()) - text_h - base - 8
+        if top < 0:
+            top = min(height - text_h - base - 8, int(points[:, 1].max()) + 4)
+        cv2.rectangle(marked, (left, top), (left + text_w + 8, top + text_h + base + 8), MARK_RED, -1)
+        cv2.putText(marked, label, (left + 4, top + text_h + 4), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), thick, cv2.LINE_AA)
+    return marked
+
+
+def table_mark_label(label: str, seconds: float | None = None) -> str:
+    """نص الإطار بأرقام لاتينية (خط الرسم لا يكتب العربية): T8 10 min."""
+    name = f"T{label}" if str(label).strip() else "T"
+    return name if seconds is None else f"{name}  {int(round(seconds / 60))} min"
+
+
 def crop_zone(frame, polygon, expand: float = 1.25):
     """يقصّ منطقة الطاولة من الإطار — لقطة الدليل تُظهر الطاولة وحدها."""
     height, width = frame.shape[:2]
@@ -323,6 +357,7 @@ class CameraState:
         # وتُرفق بتنبيه التأخير إن وقع — لا تُرسل ولا تُخزَّن إن وصل الطلب في وقته.
         self.stage_shots: dict[int, list[tuple[float, str]]] = {}
         self.drawer_patches: dict[int, object] = {}  # آخر صورة مصغّرة لكل منطقة درج
+        self.table_people: dict[int, list] = {}  # مربعات الجالسين عند كل طاولة في آخر إطار
 
     def apply(self, zones: list[dict], thresholds: dict) -> None:
         table_config = TableConfig(
@@ -379,7 +414,8 @@ class CameraState:
     def update(self, now: float, boxes: list, off_hours: bool) -> list[dict]:
         events: list[dict] = []
         tables = {zid: expand_polygon(z["points"], TABLE_EXPAND) for zid, z in self.zones.items() if z["kind"] == "table"}
-        table_counts = assign_to_tables(boxes, tables) if tables else {}
+        self.table_people = boxes_at_tables(boxes, tables) if tables else {}
+        table_counts = {zone_id: len(found) for zone_id, found in self.table_people.items()}
         for zone_id, zone in self.zones.items():
             tracker = self.trackers[zone_id]
             if zone["kind"] == "table":
@@ -397,9 +433,14 @@ class CameraState:
         wants = event.pop("wantImage", False)
         zone = self.zones.get(event["zoneId"])
         kind = event["type"]
+        # لقطات الطاولة تُعلَّم: إطار حول الطاولة ومربع حول كل جالس عليها
+        marked = frame
+        if zone and zone["kind"] == "table" and kind in ("table_seated", "table_order_check"):
+            waited = event.get("seconds") if kind == "table_order_check" else None
+            marked = mark_table(frame, zone["points"], self.table_people.get(event["zoneId"], []), table_mark_label(zone["label"], waited))
         if kind == "table_seated":
             # أول ما يجلس العميل: لقطة تُحفظ هنا وتبدأ بها سلسلة متابعة الطلب
-            self.stage_shots[event["zoneId"]] = [(event["at"], encode_jpeg(frame, 800, 65))] if wants else []
+            self.stage_shots[event["zoneId"]] = [(event["at"], encode_jpeg(marked, 800, 65))] if wants else []
             return False
         if not wants:
             if kind == "table_session":
@@ -408,14 +449,14 @@ class CameraState:
         if kind == "table_order_check" and zone:
             # لقطة كاملة للدليل + قصّ للطاولة يتحقق منه الخادم: هل وصل الطلب؟
             shots = self.stage_shots.setdefault(event["zoneId"], [])
-            event["image"] = encode_jpeg(frame, 960, 75)
+            event["image"] = encode_jpeg(marked, 1280, 80)
             event["crop"] = encode_jpeg(crop_zone(frame, zone["points"], 1.6), 900, 85)
             if event.get("stage") == "final":
                 event["before"] = [
                     {"image": image, "secondsBefore": round(event["at"] - at, 1)} for at, image in shots[-2:] if image
                 ]
             else:
-                shots.append((event["at"], encode_jpeg(frame, 800, 65)))
+                shots.append((event["at"], encode_jpeg(marked, 800, 65)))
         elif kind == "drawer_activity" and zone:
             # لقطة كاملة للدليل + قصّ حول الدرج يتحقق منه الخادم: هل الدرج مفتوح؟
             event["image"] = encode_jpeg(frame, 960, 75)

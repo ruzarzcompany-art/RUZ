@@ -375,7 +375,7 @@ async function submitReview(event) {
   await refreshAll();
 }
 
-/* ── صنّف الصور: مهم / غير مهم ─────────────────────────────────── */
+/* ── صنّف الصور: مهم / خطأ في التحليل / غير مهم ─────────────────────────────────── */
 
 const CLASSIFY_DAYS = 14;
 const CLASSIFY_PAGE = 12;
@@ -454,9 +454,19 @@ function classifyCard(alert, label) {
   const actions = document.createElement("div");
   actions.className = "row row--wrap";
   if (state.access.canReview) {
+    // ملاحظة اختيارية: يوضّح بها المالك ما الخطأ أو لماذا هو مهم — تُحفظ مع التصنيف
+    const remark = document.createElement("input");
+    remark.type = "text";
+    remark.className = "input";
+    remark.maxLength = 300;
+    remark.placeholder = "ملاحظتك (اختياري): ما الخطأ أو ما المهم؟";
+    remark.setAttribute("aria-label", "ملاحظة التصنيف");
+    card.append(remark);
+    const send = (kind) => (node) => submitClassify(alert, kind, card, node, remark.value);
     actions.append(
-      button("مهم", { className: "btn btn--primary btn--sm", onClick: (node) => submitClassify(alert, "confirmed", card, node) }),
-      button("غير مهم", { className: "btn btn--ghost btn--sm", onClick: (node) => submitClassify(alert, "dismissed", card, node) }),
+      button("مهم — التحليل صحيح", { className: "btn btn--primary btn--sm", onClick: send("important") }),
+      button("خطأ في التحليل", { className: "btn btn--danger btn--sm", onClick: send("wrong") }),
+      button("غير مهم", { className: "btn btn--ghost btn--sm", onClick: send("not") }),
     );
   } else {
     actions.append(paragraph("التصنيف يحتاج صلاحية مراجعة التنبيهات."));
@@ -465,11 +475,26 @@ function classifyCard(alert, label) {
   return card;
 }
 
-async function submitClassify(alert, decision, card, node) {
+/** التصنيفات الثلاثة: صحيح ومهم / التحليل نفسه خطأ / صحيح لكنه غير مهم. */
+const CLASSIFY_KINDS = {
+  important: { decision: "confirmed", note: "صنّفه المالك: مهم — التحليل صحيح" },
+  wrong: { decision: "dismissed", note: "صنّفه المالك: خطأ في التحليل" },
+  not: { decision: "dismissed", note: "صنّفه المالك: غير مهم" },
+};
+
+function classifyKindOf(alert) {
+  if (alert.status === "confirmed") return "important";
+  return (alert.reviewNote ?? "").includes("خطأ في التحليل") ? "wrong" : "not";
+}
+
+async function submitClassify(alert, kind, card, node, remark = "") {
+  const { decision, note: base } = CLASSIFY_KINDS[kind];
+  const extra = remark.trim();
+  const note = extra ? `${base} — ${extra}` : base;
   setBusy(node, true);
   const res = await api(`/surveillance/alerts/${alert.id}/review`, {
     method: "POST",
-    body: { decision, note: decision === "confirmed" ? "صنّفه المالك: مهم" : "صنّفه المالك: غير مهم" },
+    body: { decision, note },
   });
   setBusy(node, false);
   if (!res.ok) {
@@ -482,7 +507,7 @@ async function submitClassify(alert, decision, card, node) {
     classify.pending.splice(index, 1);
     classify.shown = Math.max(0, classify.shown - 1);
   }
-  classify.reviewed.push({ ...alert, status: decision });
+  classify.reviewed.push({ ...alert, status: decision, reviewNote: note });
   if (!el("sv-classify-list").children.length) renderClassifyMore();
   else updateClassifyCount();
   renderClassifySummary();
@@ -495,19 +520,19 @@ function renderClassifySummary() {
   const types = new Map((state.meta?.alertTypes ?? []).map((t) => [t.key, t]));
   const byType = new Map();
   for (const alert of classify.reviewed) {
-    const entry = byType.get(alert.alertType) ?? { important: 0, not: 0 };
-    if (alert.status === "confirmed") entry.important += 1;
-    else entry.not += 1;
+    const entry = byType.get(alert.alertType) ?? { important: 0, wrong: 0, not: 0 };
+    entry[classifyKindOf(alert)] += 1;
     byType.set(alert.alertType, entry);
   }
   if (!byType.size) {
     box.textContent = "لم تصنّف شيئاً بعد.";
     return;
   }
-  for (const [type, entry] of [...byType].sort((a, b) => b[1].important + b[1].not - (a[1].important + a[1].not))) {
-    const total = entry.important + entry.not;
+  const totalOf = (entry) => entry.important + entry.wrong + entry.not;
+  for (const [type, entry] of [...byType].sort((a, b) => totalOf(b[1]) - totalOf(a[1]))) {
+    const total = totalOf(entry);
     const line = paragraph(
-      `${types.get(type)?.label ?? type}: مهم ${entry.important} · غير مهم ${entry.not} (${Math.round((entry.not / total) * 100)}٪ غير مهم)`,
+      `${types.get(type)?.label ?? type}: مهم ${entry.important} · خطأ في التحليل ${entry.wrong} · غير مهم ${entry.not} (${Math.round((entry.wrong / total) * 100)}٪ خطأ في التحليل)`,
     );
     box.append(line);
   }

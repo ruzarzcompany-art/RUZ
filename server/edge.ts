@@ -444,11 +444,11 @@ async function verifyOrder(image: Buffer): Promise<{ verdict: OrderVerdict; note
               "In this restaurant customers order and pay at the cashier FIRST, then sit down and wait for their food to be brought to the table.",
               "Neighbouring tables may appear at the edges — judge ONLY the table in the centre of the crop.",
               "Decide whether the order has reached this table:",
-              "- served: food is on the table or the customers are eating: plates, rice platters, bowls, trays with dishes, or food containers in front of them.",
-              "- waiting: customers are seated but there is no food on the table. A tissue box, condiment set, table number, phones, keys, bags, a receipt, or only water bottles / drinks still count as WAITING.",
+              "- served: food is on the table OR a customer is eating: plates, rice platters, bowls, trays with dishes, food containers in front of them, or a person with a hand at the mouth / bent over a dish / holding a spoon or a piece of food. A customer who is eating is ALWAYS served, even when the dishes themselves are hard to make out.",
+              "- waiting: customers are seated, the table top is clearly visible, and there is clearly no food on it and nobody is eating. A tissue box, condiment set, table number, phones, keys, bags, a receipt, or only water bottles / drinks still count as WAITING.",
               "- empty: nobody is sitting at this table.",
               "- unclear: too dark, blurred, blocked or too small to tell whether there is food.",
-              "Only answer served when you can actually see food dishes. If you are unsure between served and waiting, answer unclear.",
+              "Answer waiting ONLY when you can clearly see the table top and are confident there is no food and nobody is eating — a wrong 'waiting' sends a false delay alert about a customer who is already eating. If the table top is hidden by the customers, too small, or you are unsure between served and waiting, answer unclear.",
               "Write the note in short Arabic. Call the order_state tool.",
             ].join("\n"),
           },
@@ -674,6 +674,8 @@ export async function ingestEdgeEvent(branch: BranchRow, raw: Record<string, unk
   let verdict: string | undefined;
   // تنبيه تأخير الطلب: دليله لقطات المتابعة (عند الجلوس ← نصف المهلة ← نهايتها)
   let stageShots = false;
+  // تقريب الطاولة المتأخرة: القصّ الذي حُكم عليه، يُحفظ مع الدليل ليُرى ما على الطاولة
+  let zoomShot: Buffer | null = null;
   const ref = `edge:${zone.id}:${type}:${Math.floor(when(raw.since, at).getTime() / 1000)}`;
 
   if (type === "table_order_check") {
@@ -692,19 +694,19 @@ export async function ingestEdgeEvent(branch: BranchRow, raw: Record<string, unk
       }
     }
     // وصل الطلب، أو قام العملاء: لا تنبيه. واللقطة الوسطى للمتابعة فقط — التنبيه
-    // واحد، ولا يخرج إلا عند نهاية المهلة والطلب لم يُرَ على الطاولة.
-    if (state === "served" || state === "empty" || !final) {
+    // واحد، ولا يخرج إلا عند نهاية المهلة والطاولة تُرى بوضوح بلا طعام.
+    // واللقطة غير الواضحة لا تُنبّه أبداً (كانت تُخرج «تأخير» على عميل يأكل):
+    // الجهاز يعيد التصوير بعد دقيقتين حتى يتبيّن الأمر.
+    if (state !== "waiting" || !final) {
       return { ok: true, type, raised: false, verdict: state === "empty" ? "unclear" : state };
     }
     verdict = "late";
     alertType = "customer_wait";
     const who = people === 1 ? "العميل جالس" : people > 1 ? `${people} عملاء جالسون` : "العملاء جالسون";
-    details =
-      state === "waiting"
-        ? `${tableName}: تأخّر الطلب — ${who} منذ ${minutesText(seconds)} والطلب لم يصل للطاولة، والعميل قد يتذمّر${note ? ` (${note})` : ""}. رصد مباشر من الكاميرا ${camera.cameraNumber}.`
-        : `${tableName}: ${who} منذ ${minutesText(seconds)} ولم يتأكد وصول الطلب للطاولة (اللقطة غير واضحة — راجع الصور). رصد مباشر من الكاميرا ${camera.cameraNumber}.`;
-    confidence = state === "waiting" ? "high" : "medium";
+    details = `${tableName}: تأخّر الطلب — ${who} منذ ${minutesText(seconds)} والطلب لم يصل للطاولة، والعميل قد يتذمّر${note ? ` (${note})` : ""}. الطاولة محدّدة في الصورة بإطار أحمر والعميل بمربع أصفر. رصد مباشر من الكاميرا ${camera.cameraNumber}.`;
+    confidence = "high";
     stageShots = true;
+    zoomShot = crop && crop !== image ? crop : null;
   } else if (type === "table_unattended") {
     // نسخة الجهاز القديمة (قبل لقطات متابعة الطلب): تستنتج من حركة الأشخاص حول
     // الطاولة أن أحداً لم يصلها — أي أن الطلب لم يُحضَر بعد.
@@ -785,6 +787,18 @@ export async function ingestEdgeEvent(branch: BranchRow, raw: Record<string, unk
       await saveEvidence({ branch, camera, image: shot.image, at: shot.at, alertId: result.id, people, note: details, caption }).catch((error) =>
         console.error("[edge] تعذّر حفظ لقطة الدليل:", error instanceof Error ? error.message : error),
       );
+    }
+    if (zoomShot) {
+      await saveEvidence({
+        branch,
+        camera,
+        image: zoomShot,
+        at: new Date(at.getTime() + 1000),
+        alertId: result.id,
+        people,
+        note: details,
+        caption: `تقريب ${tableName}`,
+      }).catch((error) => console.error("[edge] تعذّر حفظ تقريب الطاولة:", error instanceof Error ? error.message : error));
     }
   }
   return { ok: true, type, raised: !result.duplicate, alertId: result.id, verdict };
