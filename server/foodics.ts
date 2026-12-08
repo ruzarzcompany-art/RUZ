@@ -24,6 +24,7 @@ import { and, asc, eq, gte, inArray, like, lt, lte, ne, sql } from "drizzle-orm"
 import { getDb } from "../db/index.js";
 import {
   branches,
+  cashExpenses,
   cashierClosings,
   employees,
   foodicsConnection,
@@ -513,6 +514,9 @@ function hhmm(at: Date, tz: string): string {
   return `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
 }
 
+/** مصروف الدرج يُكتب في «سِجل» بعد الصرف بدقائق، فنافذته أوسع من نافذة الفاتورة. */
+const DRAWER_EXPENSE_MINUTES = 10;
+
 async function matchDrawerEvents(branch: BranchRow, settings: Awaited<ReturnType<typeof settingsFor>>, syncedUntil: Date, stats: SyncStats) {
   const db = getDb();
   const tz = safeTimeZone(branch.timezone);
@@ -547,12 +551,31 @@ async function matchDrawerEvents(branch: BranchRow, settings: Awaited<ReturnType
       .orderBy(asc(foodicsOrders.closedAt))
       .limit(5);
     const cashOrders = near.filter((o) => o.state === "closed" || o.state === "returned");
-    const matched = cashOrders.length > 0;
-    const note = matched
+    // مصروف درج سُجّل في «سِجل» قرب وقت الفتح يبرّره (الصرف مسموح للكاشير والمدير بشرط تسجيله)
+    const expenseWindowMs = DRAWER_EXPENSE_MINUTES * 60_000;
+    const expenses = cashOrders.length
+      ? []
+      : await db
+          .select({ description: cashExpenses.description, amount: cashExpenses.amount, createdAt: cashExpenses.createdAt })
+          .from(cashExpenses)
+          .where(
+            and(
+              eq(cashExpenses.branchId, branch.id),
+              gte(cashExpenses.createdAt, new Date(event.occurredAt.getTime() - expenseWindowMs)),
+              lte(cashExpenses.createdAt, new Date(event.occurredAt.getTime() + expenseWindowMs)),
+            ),
+          )
+          .limit(3);
+    const matched = cashOrders.length > 0 || expenses.length > 0;
+    const note = cashOrders.length
       ? `مطابقة فوديكس: ${cashOrders
           .map((o) => `فاتورة #${o.reference} ${o.closedAt ? hhmm(o.closedAt, tz) : ""} بمبلغ ${o.total}${o.creatorName ? ` (${o.creatorName})` : ""}`)
           .join("، ")} — يرجَّح أن فتح الدرج مبرَّر.`
-      : `مطابقة فوديكس: لا توجد أي فاتورة مغلقة في فوديكس خلال ±${settings.foodicsMatchMinutes} دقيقة من فتح الدرج — الاشتباه قائم ويحتاج مراجعة المقطع.`;
+      : expenses.length
+        ? `مطابقة فوديكس: لا فاتورة قرب وقت الفتح، لكن سُجّل مصروف درج: ${expenses
+            .map((e) => `${e.description} ${e.amount} ريال ${hhmm(e.createdAt, tz)}`)
+            .join("، ")} — يرجَّح أن فتح الدرج للصرف المسجَّل.`
+        : `مطابقة فوديكس: لا توجد أي فاتورة مغلقة في فوديكس خلال ±${settings.foodicsMatchMinutes} دقيقة من فتح الدرج ولا مصروف درج مسجَّل خلال ±${DRAWER_EXPENSE_MINUTES} دقائق — الاشتباه قائم ويحتاج مراجعة المقطع.`;
 
     await db
       .update(surveillancePosEvents)
