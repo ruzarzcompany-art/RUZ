@@ -97,6 +97,8 @@ function renderSettings() {
   el("ct-table-wait").value = s.tableWaitMinutes;
   el("ct-table-clear").value = s.tableClearMinutes;
   el("ct-evidence-cams").value = s.evidenceCameras ?? "";
+  el("ct-night-cams").value = s.nightCameras ?? "";
+  el("ct-day-cams").value = s.dayCameras ?? "";
   el("ct-stars").value = s.reviewMaxStars;
   el("ct-tables").value = s.tableCount;
   el("ct-brief-time").value = s.briefTime;
@@ -317,6 +319,8 @@ async function saveSettings(event) {
         tableWaitMinutes: Number(el("ct-table-wait").value),
         tableClearMinutes: Number(el("ct-table-clear").value),
         evidenceCameras: el("ct-evidence-cams").value,
+        nightCameras: el("ct-night-cams").value,
+        dayCameras: el("ct-day-cams").value,
         reviewMaxStars: Number(el("ct-stars").value),
         tableCount: Number(el("ct-tables").value),
         briefTime: el("ct-brief-time").value,

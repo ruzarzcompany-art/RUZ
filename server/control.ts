@@ -168,6 +168,8 @@ export async function controlSettingsFor(branchId: number) {
     briefTime: row?.briefTime ?? "23:45",
     briefLastDate: row?.briefLastDate ?? "",
     evidenceCameras: row?.evidenceCameras ?? "2,4,6",
+    nightCameras: row?.nightCameras ?? "",
+    dayCameras: row?.dayCameras ?? "",
   };
 }
 
