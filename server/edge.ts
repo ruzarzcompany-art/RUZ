@@ -202,6 +202,8 @@ export async function edgeConfig(branch: BranchRow, caps: string[] = []) {
     previewCameras: cameras.map(agentKey),
     // خارج الدوام يريح الجهاز ما عدا هذه الكاميرات (بأرقام قنواتها عنده)؛ قائمة فارغة = لا راحة
     nightCameras: nightCameraKeys(control.nightCameras, cameras),
+    // وقت الدوام يحلّل الجهاز هذه الكاميرات فقط؛ قائمة فارغة = كل الكاميرات
+    dayCameras: nightCameraKeys(control.dayCameras, cameras),
     cameras: cameras
       .map((camera) => ({
         // الجهاز يعرف الكاميرا برقم قناتها عنده، لا بترتيب عرضها في «سِجل»

@@ -2232,6 +2232,8 @@ export const controlSettings = pgTable("control_settings", {
   evidenceCameras: text("evidence_cameras").notNull().default("2,4,6"),
   /** الكاميرات التي يبقى جهاز التحليل عليها خارج الدوام (أرقامها كما في «سِجل»)؛ فارغ = كل الكاميرات */
   nightCameras: text("night_cameras").notNull().default(""),
+  /** الكاميرات التي يحلّلها جهاز التحليل وقت الدوام (أرقامها كما في «سِجل»)؛ فارغ = كل الكاميرات */
+  dayCameras: text("day_cameras").notNull().default(""),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

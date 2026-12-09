@@ -190,7 +190,7 @@ class Camera(threading.Thread):
             capture.release()
             self.ok = False
             if self.resting:
-                log.info("الكاميرا %s: راحة خارج الدوام — أُغلق بثها", self.number)
+                log.info("الكاميرا %s: خارج قائمة التحليل الآن — أُغلق بثها", self.number)
             else:
                 log.warning("الكاميرا %s: انقطع البث — إعادة الاتصال", self.number)
 
@@ -579,12 +579,13 @@ class Agent:
         return True
 
     def resting_cameras(self, off_hours: bool) -> set[str]:
-        """الكاميرات التي يرتاح منها الجهاز الآن: خارج الدوام، وكل ما ليس في «كاميرات الليل».
-        قائمة فارغة من الخادم = لا راحة (كل الكاميرات تعمل كما كانت)."""
-        night = {short_number(str(key)) for key in self.remote.get("nightCameras") or []}
-        if not off_hours or not night:
+        """الكاميرات التي يتركها الجهاز الآن: كل ما ليس في «كاميرات الدوام» وقت العمل،
+        أو ليس في «كاميرات الليل» خارجه. قائمة فارغة من الخادم = كل الكاميرات تعمل كما كانت."""
+        wanted = self.remote.get("nightCameras" if off_hours else "dayCameras") or []
+        keep = {short_number(str(key)) for key in wanted}
+        if not keep:
             return set()
-        return {number for number in self.cameras if short_number(self.server_numbers.get(number, number)) not in night and short_number(number) not in night}
+        return {number for number in self.cameras if short_number(self.server_numbers.get(number, number)) not in keep and short_number(number) not in keep}
 
     def off_hours(self, now: float) -> bool:
         hours = self.remote.get("hours", {})
