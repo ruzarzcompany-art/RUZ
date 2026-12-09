@@ -144,12 +144,16 @@ class Camera(threading.Thread):
         self.frame = None
         self.frame_at = 0.0
         self.ok = False
+        self.resting = False  # راحة خارج الدوام: يُغلق البث فلا يُفكّ ولا يُحلَّل
         self.lock = threading.Lock()
         self.stop_flag = threading.Event()
 
     def run(self) -> None:
         delay = 2.0
         while not self.stop_flag.is_set():
+            if self.resting:
+                self.stop_flag.wait(5.0)
+                continue
             # مهلة للفتح والقراءة: بلا مهلة يعلق read() للأبد حين ينقطع البث بصمت
             # (إعادة تشغيل جهاز التسجيل أو هبّة في الشبكة) فتتجمّد الكاميرا حتى يُعاد تشغيل الجهاز.
             capture = cv2.VideoCapture(
@@ -168,7 +172,7 @@ class Camera(threading.Thread):
             delay = 2.0
             failures = 0
             last_good = time.time()
-            while not self.stop_flag.is_set():
+            while not self.stop_flag.is_set() and not self.resting:
                 grabbed, frame = capture.read()
                 if not grabbed or frame is None:
                     failures += 1
@@ -185,7 +189,10 @@ class Camera(threading.Thread):
                     self.ok = True
             capture.release()
             self.ok = False
-            log.warning("الكاميرا %s: انقطع البث — إعادة الاتصال", self.number)
+            if self.resting:
+                log.info("الكاميرا %s: راحة خارج الدوام — أُغلق بثها", self.number)
+            else:
+                log.warning("الكاميرا %s: انقطع البث — إعادة الاتصال", self.number)
 
     def latest(self, max_age: float = 5.0):
         with self.lock:
@@ -571,6 +578,14 @@ class Agent:
                 self.cameras[number].start()
         return True
 
+    def resting_cameras(self, off_hours: bool) -> set[str]:
+        """الكاميرات التي يرتاح منها الجهاز الآن: خارج الدوام، وكل ما ليس في «كاميرات الليل».
+        قائمة فارغة من الخادم = لا راحة (كل الكاميرات تعمل كما كانت)."""
+        night = {short_number(str(key)) for key in self.remote.get("nightCameras") or []}
+        if not off_hours or not night:
+            return set()
+        return {number for number in self.cameras if short_number(self.server_numbers.get(number, number)) not in night and short_number(number) not in night}
+
     def off_hours(self, now: float) -> bool:
         hours = self.remote.get("hours", {})
         zone = ZoneInfo(self.remote.get("branch", {}).get("timezone", "Asia/Riyadh"))
@@ -582,7 +597,11 @@ class Agent:
             "version": 4,
             "uptimeMinutes": int((time.time() - self.started) / 60),
             "fps": self.fps,
-            "cameras": [{"number": number, "ok": camera.ok} for number, camera in sorted(self.cameras.items())],
+            # الكاميرا المرتاحة خارج الدوام سليمة لا معطّلة
+            "cameras": [
+                {"number": number, "ok": camera.ok or camera.resting, "resting": camera.resting}
+                for number, camera in sorted(self.cameras.items())
+            ],
             "pending": self.outbox.qsize(),
             "zones": [zone for state in list(self.states.values()) for zone in state.live(time.time())],
         }
@@ -769,7 +788,11 @@ class Agent:
         while True:
             tick = time.time()
             off_hours = self.off_hours(tick)
+            resting = self.resting_cameras(off_hours)
             for number, camera in list(self.cameras.items()):
+                camera.resting = number in resting
+                if camera.resting:
+                    continue
                 frame = camera.latest()
                 if frame is None:
                     continue

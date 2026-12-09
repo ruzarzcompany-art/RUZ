@@ -2230,6 +2230,8 @@ export const controlSettings = pgTable("control_settings", {
   liveUntil: timestamp("live_until", { withTimezone: true }),
   /** كاميرات لقطات «فواتير الخصم» — أرقامها كما في «سِجل» مفصولة بفواصل؛ فارغ = إيقاف */
   evidenceCameras: text("evidence_cameras").notNull().default("2,4,6"),
+  /** الكاميرات التي يبقى جهاز التحليل عليها خارج الدوام (أرقامها كما في «سِجل»)؛ فارغ = كل الكاميرات */
+  nightCameras: text("night_cameras").notNull().default(""),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

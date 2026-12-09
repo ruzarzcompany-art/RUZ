@@ -194,9 +194,21 @@ controlRouter.put("/control/settings", ...canManage, async (req: AuthedRequest, 
   ];
   if (evidenceCameras.length > 4) return bad(res, "كاميرات لقطات فواتير الخصم: 4 على الأكثر");
 
+  // كاميرات الليل: ما يبقى عليه جهاز التحليل خارج الدوام؛ فارغ = كل الكاميرات
+  const nightCameras = [
+    ...new Set(
+      (asString(body.nightCameras, 200) ?? current.nightCameras)
+        .split(/[,،\s]+/)
+        .map((part) => part.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (nightCameras.length > 32) return bad(res, "كاميرات الليل: 32 على الأكثر");
+
   const set = {
     enabled: asBool(body.enabled) ?? current.enabled,
     evidenceCameras: evidenceCameras.join(","),
+    nightCameras: nightCameras.join(","),
     staffAckMinutes,
     orderStaffAckMinutes,
     managerAckMinutes,

@@ -169,6 +169,16 @@ function displayState(state: Record<string, unknown> | null) {
 }
 
 /** ما يحتاجه جهاز التحليل: المناطق لكل كاميرا والحدود وساعات العمل. */
+/** أرقام «سِجل» المكتوبة في الإعداد ← أرقام القنوات عند الجهاز. رقم لا يطابق كاميرا يُهمل. */
+export function nightCameraKeys(
+  setting: string,
+  cameras: Array<{ cameraNumber: string; agentNumber?: string | null }>,
+): string[] {
+  const wanted = new Set(setting.split(/[,،\s]+/).map((part) => part.trim()).filter(Boolean));
+  if (!wanted.size) return [];
+  return cameras.filter((camera) => wanted.has(camera.cameraNumber)).map(agentKey);
+}
+
 /** أنواع المناطق التي يفهمها كل جهاز مهما كانت نسخته؛ ما عداها يُرسل فقط لمن يعلن دعمه. */
 const BASE_ZONE_KINDS = new Set<string>(["table", "queue", "door", "restricted"]);
 
@@ -190,6 +200,8 @@ export async function edgeConfig(branch: BranchRow, caps: string[] = []) {
     // كل الكاميرات الفعّالة بأرقام قنواتها: الجهاز يفتح معاينة أي قناة رقمية منها ولو لم
     // تُعرَّف في config.json — فتكفي إضافة الكاميرا في «سِجل» دون لمس الجهاز.
     previewCameras: cameras.map(agentKey),
+    // خارج الدوام يريح الجهاز ما عدا هذه الكاميرات (بأرقام قنواتها عنده)؛ قائمة فارغة = لا راحة
+    nightCameras: nightCameraKeys(control.nightCameras, cameras),
     cameras: cameras
       .map((camera) => ({
         // الجهاز يعرف الكاميرا برقم قناتها عنده، لا بترتيب عرضها في «سِجل»
