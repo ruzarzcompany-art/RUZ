@@ -28,6 +28,8 @@
         <fieldset id="verdicts" hidden style="border:0;padding:0;margin:0 0 10px">
           <legend style="font-weight:700;margin-bottom:6px">حكمك على الحالة</legend>
         </fieldset>
+        <label for="employee" id="employee-label" hidden>من الموظف صاحب المخالفة؟</label>
+        <select id="employee" hidden style="width:100%;padding:10px;margin-bottom:10px;font:inherit"></select>
         <label for="note" id="note-label">ماذا فعلت؟ (اختياري)</label>
         <input id="note" type="text" maxlength="300" autocomplete="off" />
         <button class="btn" id="submit" type="submit">استلمت التنبيه</button>
@@ -126,12 +128,24 @@
         }
         box.hidden = false;
         if (violation.aiCheckNote) {
-          $("ai-check").textContent = `الفحص الثاني للصورة: ${violation.aiCheckNote}`;
+          $("ai-check").textContent = `❗ مهم — رأي النظام بعد فحص الصورة: ${violation.aiCheckNote}`;
+          $("ai-check").style.fontWeight = "700";
           $("ai-check").hidden = false;
         }
         if (isOwner || violation.resolution) {
           $("case-summary").textContent = violation.summary;
           $("case-summary").hidden = false;
+        }
+        if (!isOwner && violation.employees.length) {
+          const select = $("employee");
+          select.append(new Option("— اختر الموظف —", ""));
+          for (const person of violation.employees) select.append(new Option(person.nearby ? `${person.name} (كان في المكان)` : person.name, person.id));
+          if (violation.violatorEmployeeId) select.value = String(violation.violatorEmployeeId);
+          select.hidden = false;
+          $("employee-label").hidden = false;
+        }
+        if (isOwner && violation.violatorName) {
+          $("case-summary").textContent = `${violation.summary} · الموظف كما سمّاه المدير: ${violation.violatorName}`;
         }
         $("note-label").textContent = isOwner ? "ملاحظتك (اختياري)" : "ملاحظتك: ما الذي حدث وماذا فعلت؟ (مطلوب — يراها المالك)";
         $("note").required = !isOwner;
@@ -154,7 +168,7 @@
         const res = await fetch("/api/control/ack", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ t: token, note: $("note").value, verdict, confirm }),
+          body: JSON.stringify({ t: token, note: $("note").value, verdict, confirm, employeeId: $("employee").value || null }),
         });
         const data = await res.json();
         if (!data.ok) throw new Error(data.error);

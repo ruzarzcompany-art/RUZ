@@ -2326,6 +2326,9 @@ export const controlDispatches = pgTable(
     aiCheckNote: text("ai_check_note").notNull().default(""),
     /** اختيار مدير المطعم: valid_warned | valid_penalty | not_violation | analysis_error */
     managerVerdict: text("manager_verdict").notNull().default(""),
+    /** الموظف صاحب المخالفة كما سمّاه مدير المطعم (الكاميرا لا تتعرّف على الوجوه) */
+    violatorEmployeeId: integer("violator_employee_id").references(() => employees.id, { onDelete: "set null" }),
+    violatorName: text("violator_name").notNull().default(""),
     /** اختيار المالك بالقيم نفسها، وملاحظته */
     ownerVerdict: text("owner_verdict").notNull().default(""),
     ownerNote: text("owner_note").notNull().default(""),

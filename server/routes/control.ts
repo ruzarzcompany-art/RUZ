@@ -28,7 +28,7 @@
  */
 
 import { Router, type Request, type Response } from "express";
-import { and, desc, eq, gte } from "drizzle-orm";
+import { and, asc, desc, eq, gte } from "drizzle-orm";
 import { getDb } from "../../db/index.js";
 import {
   branches,
@@ -64,12 +64,13 @@ import {
   needsManagerAction,
   isStaffViolation,
   submitOwnerVerdict,
+  systemOpinionText,
   violationsReportHtml,
   violationsReportUrl,
   whatsappConfig,
   type Tier,
 } from "../control.js";
-import { VERDICTS, VERDICT_LABELS, asVerdict, caseSummary } from "../violations.js";
+import { VERDICTS, VERDICT_LABELS, asVerdict, caseSummary, isViolation } from "../violations.js";
 import {
   ZONE_KINDS,
   edgeConfig,
@@ -433,6 +434,16 @@ async function ackContext(token: unknown) {
   return { ...parsed, ...row, recipient };
 }
 
+async function violatorChoices(branchId: number, nearby: number[]) {
+  const rows = await getDb()
+    .select({ id: employees.id, name: employees.fullName })
+    .from(employees)
+    .where(and(eq(employees.branchId, branchId), eq(employees.isActive, true)))
+    .orderBy(asc(employees.fullName));
+  const near = new Set(nearby);
+  return [...rows.filter((r) => near.has(r.id)).map((r) => ({ ...r, nearby: true })), ...rows.filter((r) => !near.has(r.id)).map((r) => ({ ...r, nearby: false }))];
+}
+
 /** قراءة فقط — فتح الرابط (أو معاينته من واتساب) لا يؤكد الاستلام. */
 controlRouter.get("/control/ack-info", async (req: Request, res: Response) => {
   const context = await ackContext(req.query.t);
@@ -469,7 +480,11 @@ controlRouter.get("/control/ack-info", async (req: Request, res: Response) => {
             managerVerdict: dispatch.managerVerdict,
             ownerVerdict: dispatch.ownerVerdict,
             ownerNote: context.recipient.tier === "owner" ? dispatch.ownerNote : "",
-            aiCheckNote: dispatch.aiCheckNote,
+            aiCheckNote: systemOpinionText({ verdict: dispatch.aiCheck, note: dispatch.aiCheckNote }),
+            violatorEmployeeId: dispatch.violatorEmployeeId,
+            violatorName: dispatch.violatorName,
+            // المدير يسمّي الموظف: من كان في المكان أولاً ثم بقية موظفي الفرع
+            employees: context.recipient.tier === "manager" ? await violatorChoices(dispatch.branchId, alert.employeeIds ?? []) : [],
             aiAdvice: context.recipient.tier === "owner" ? dispatch.aiAdvice : "",
             resolution: dispatch.resolution,
             summary: caseSummary(dispatch).text,
@@ -504,11 +519,16 @@ controlRouter.post("/control/ack", async (req: Request, res: Response) => {
     return bad(res, violation ? "اكتب ملاحظتك على الحالة قبل التأكيد" : "اكتب الإجراء الذي اتخذته قبل التأكيد");
   }
   if (violation && context.recipient.tier === "manager" && !verdict) return bad(res, "اختر حكمك على الحالة");
+  const violatorId = asId(body.employeeId);
+  if (violation && context.recipient.tier === "manager" && verdict && isViolation(verdict) && violatorId === null) {
+    return bad(res, "اختر اسم الموظف صاحب المخالفة");
+  }
   const result = await acknowledge({
     dispatchId: context.dispatchId,
     recipientId: context.recipientId,
     note,
     verdict: violation ? verdict : null,
+    violatorEmployeeId: violation ? violatorId : null,
   });
   if (!result.ok) return bad(res, result.error ?? "تعذّر التأكيد");
   res.json({ ok: true, already: result.already });

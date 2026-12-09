@@ -586,6 +586,7 @@ export async function violationsReportHtml(branch: BranchRow, date: string): Pro
     const names = (a.employeeIds ?? []).map((id) => nameOf.get(id)).filter(Boolean).join("، ");
     const imgs = images.get(a.id) ?? [];
     const d = dispatchOf.get(a.id);
+    const who = d?.violatorName ? `${d.violatorName} (سمّاه المدير)` : names || a.peopleNote.split("|")[0] || "—";
     const wanted = a.suggestedAction || ALERT_TYPES[a.alertType]?.action || "";
     const taken = managerActionCell(a.alertType, d);
     let done = taken.state === "done" ? `<b>${esc(taken.text)}</b>` : `<span class="${taken.state === "missing" ? "sus" : ""}">${esc(taken.text)}</span>`;
@@ -607,7 +608,7 @@ export async function violationsReportHtml(branch: BranchRow, date: string): Pro
           .join("<br>");
       }
     }
-    return `<tr><td>${esc(hhmm(a.occurredAt, branch.timezone))}</td><td><b>${esc(label(a.alertType))}</b>${a.isSuspicion ? '<br><small class="sus">اشتباه — يُراجع المقطع</small>' : ""}</td><td>${esc(a.location)}</td><td>${esc(names || a.peopleNote.split("|")[0] || "—")}</td><td>${esc(a.details)}</td><td>${esc(wanted)}</td><td>${done}</td><td class="shots">${imgs.map((src) => `<img src="${src}" alt="">`).join("")}</td></tr>`;
+    return `<tr><td>${esc(hhmm(a.occurredAt, branch.timezone))}</td><td><b>${esc(label(a.alertType))}</b>${a.isSuspicion ? '<br><small class="sus">اشتباه — يُراجع المقطع</small>' : ""}</td><td>${esc(a.location)}</td><td>${esc(who)}</td><td>${esc(a.details)}</td><td>${esc(wanted)}</td><td>${done}</td><td class="shots">${imgs.map((src) => `<img src="${src}" alt="">`).join("")}</td></tr>`;
   };
   const table = (title: string, list: typeof shown, empty: string) =>
     `<h2>${esc(title)} <small>(${list.length})</small></h2>${
@@ -763,6 +764,8 @@ function alertMessage(input: {
   branch: BranchRow;
   recipient: RecipientRow;
   dispatchId: number;
+  /** نتيجة الفحص الثاني للصورة — تُذكر للمدير والمالك كرأي النظام */
+  systemOpinion?: string;
   escalatedFrom: Tier | null;
   waitedMinutes: number;
 }): string {
@@ -787,8 +790,9 @@ function alertMessage(input: {
     people ? `👤 ${people}` : "",
     alert.confidence && alert.confidence !== "high" ? `الدقة: ${CONFIDENCE_AR[alert.confidence] ?? alert.confidence}` : "",
     action ? `\n✅ المطلوب: ${action}` : "",
+    privileged && input.systemOpinion ? `❗ مهم — رأي النظام بعد فحص الصورة: ${input.systemOpinion}` : "",
     recipient.tier === "manager" && isStaffViolation(alert.alertType)
-      ? "✍️ افتح الرابط وشاهد الصورة، ثم اختر: مخالفة صحيحة أم ليست مخالفة أم خطأ في التحليل، واكتب ملاحظتك. المالك يرى حكمك ويحسم."
+      ? "✍️ افتح الرابط وشاهد الصورة، ثم اختر حكمك، وسمِّ الموظف، واكتب ملاحظتك. المالك يرى حكمك ويحسم."
       : recipient.tier === "manager" && needsManagerAction(alert.alertType)
         ? "✍️ افتح الرابط واكتب الإجراء الذي اتخذته — يظهر للمالك في تقرير اليوم."
         : "",
@@ -841,6 +845,7 @@ async function sendTier(input: {
   zone: string;
   escalatedFrom: Tier | null;
   waitedMinutes: number;
+  systemOpinion?: string;
 }): Promise<{ eligible: number; sent: number }> {
   const db = getDb();
   const recipients = await eligibleRecipients(input.branch.id, input.tier, input.zone, new Date());
@@ -1098,6 +1103,8 @@ export async function acknowledge(input: {
   note?: string;
   /** حكم مدير المطعم في مخالفة موظف */
   verdict?: Verdict | null;
+  /** الموظف صاحب المخالفة كما سمّاه المدير */
+  violatorEmployeeId?: number | null;
 }): Promise<{ ok: boolean; already: boolean; error?: string }> {
   const db = getDb();
   const [dispatch] = await db.select().from(controlDispatches).where(eq(controlDispatches.id, input.dispatchId));
@@ -1112,6 +1119,15 @@ export async function acknowledge(input: {
     tier = recipient.tier;
   }
   const note = (input.note ?? "").trim().slice(0, 500);
+  let violator: { id: number; name: string } | null = null;
+  if (tier === "manager" && input.violatorEmployeeId) {
+    const [person] = await db
+      .select({ id: employees.id, name: employees.fullName, branchId: employees.branchId })
+      .from(employees)
+      .where(eq(employees.id, input.violatorEmployeeId));
+    if (!person || person.branchId !== dispatch.branchId) return { ok: false, already: false, error: "الموظف المختار ليس من هذا الفرع" };
+    violator = { id: person.id, name: person.name };
+  }
   // إجراء مدير المطعم يُحفظ دائماً، حتى لو سبقه المالك إلى تأكيد الاستلام
   if (tier === "manager" && note) {
     await db
@@ -1122,9 +1138,14 @@ export async function acknowledge(input: {
         managerActionAt: new Date(),
         // الحكم لا يُغيَّر بعد أن يحسم المالك الحالة
         ...(input.verdict && !dispatch.resolution ? { managerVerdict: input.verdict } : {}),
+        ...(violator && !dispatch.resolution ? { violatorEmployeeId: violator.id, violatorName: violator.name } : {}),
         updatedAt: new Date(),
       })
       .where(eq(controlDispatches.id, dispatch.id));
+    // التنبيه يُنسب للموظف المسمّى، فتُحسب المخالفة عليه في تقارير الموظفين
+    if (violator && !dispatch.resolution) {
+      await db.update(surveillanceAlerts).set({ employeeIds: [violator.id], updatedAt: new Date() }).where(eq(surveillanceAlerts.id, dispatch.alertId));
+    }
   }
   if (dispatch.status === "acked") return { ok: true, already: true };
   await db
@@ -1144,6 +1165,13 @@ export async function acknowledge(input: {
 }
 
 /* ── مخالفات الموظفين: الفحص الثاني، حكم المدير، حسم المالك ──── */
+
+/** رأي النظام كما يُكتب للمدير: واضح في الصورة، أو غير واضح فتحقّق بنفسك. */
+export function systemOpinionText(check: { verdict: string; note: string }): string {
+  if (check.verdict === "yes") return `المخالفة واضحة في الصورة${check.note ? ` — ${check.note}` : ""}`;
+  if (check.verdict === "unsure") return `الصورة غير حاسمة، تحقّق بنفسك قبل الحكم${check.note ? ` — ${check.note}` : ""}`;
+  return "";
+}
 
 /** أقصى انتظار لربط صورة الحالة قبل إرسالها بلا فحص ثانٍ. */
 const VERIFY_MAX_WAIT_MS = 3 * 60_000;
@@ -1197,10 +1225,11 @@ export async function verifyPendingViolations(limit = 6): Promise<{ sent: number
     const route = ROUTES[alert.alertType] ?? { first: "manager" as Tier, escalate: true };
     const settings = await controlSettingsFor(branch.id);
     const zone = await alertZone(alert, route);
+    const opinion = systemOpinionText(check);
     let tier: Tier | null = route.first;
     let delivered = false;
     while (tier) {
-      const result = await sendTier({ dispatch, alert, branch, tier, zone, escalatedFrom: null, waitedMinutes: 0 });
+      const result = await sendTier({ dispatch, alert, branch, tier, zone, escalatedFrom: null, waitedMinutes: 0, systemOpinion: opinion });
       if (result.eligible > 0) {
         delivered = true;
         break;
