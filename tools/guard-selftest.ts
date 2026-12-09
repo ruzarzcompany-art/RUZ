@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { afterFailure, checkLogin, CLEAR_GUARD, type GuardState } from "../server/loginGuard.ts";
 import { ROUTES, VIOLATION_ACK_MINUTES, learnedUnimportant, managerActionCell, managerActionStats, needsManagerAction } from "../server/control.ts";
 import { capNearlyReached } from "../server/vision.ts";
+import { CHECK_QUESTIONS, alertStatusFor, caseSummary, finalVerdict, verdictsAgree } from "../server/violations.ts";
+import { isStaffViolation, violationCaseStats } from "../server/control.ts";
 import { expiredDates, newState, nextTable } from "../server/backup.ts";
 
 /* ── قفل الدخول: 5 → 5 د، 5 → 10 د، 5 → مراجعة المالك ── */
@@ -82,8 +84,44 @@ assert.equal(learnedUnimportant("dirty_table", 10, 9), true, "استُبعد 90�
 assert.equal(learnedUnimportant("dirty_table", 7, 7), false, "أقل من 8 مراجعات: لا حكم");
 assert.equal(learnedUnimportant("dirty_table", 10, 7), false, "70٪ لا تكفي");
 assert.equal(learnedUnimportant("drawer_no_sale", 50, 50), false, "الدرج لا يُكتم أبداً");
-assert.equal(learnedUnimportant("staff_phone", 50, 50), false, "ما يتطلب إجراء المدير لا يُكتم");
+assert.equal(learnedUnimportant("staff_phone", 50, 50), true, "مخالفة موظف استُبعدت دائماً: تُتعلَّم");
+assert.equal(learnedUnimportant("cash_difference", 50, 50), false, "النقد لا يُكتم");
 assert.equal(learnedUnimportant("order_no_invoice", 50, 50), false, "الحالات الكبيرة لا تُكتم");
+
+/* ── مخالفات الموظفين: حكم المدير وحسم المالك ── */
+for (const type of ["staff_phone", "station_left", "staff_gathering", "hygiene"]) {
+  assert.equal(isStaffViolation(type), true);
+  assert.ok(CHECK_QUESTIONS[type], `${type}: له سؤال فحص ثانٍ`);
+}
+assert.equal(isStaffViolation("drawer_no_sale"), false);
+assert.equal(verdictsAgree("valid_warned", "valid_penalty"), true, "اختلاف نوع الإجراء ليس خلافاً");
+assert.equal(verdictsAgree("not_violation", "analysis_error"), true);
+assert.equal(verdictsAgree("not_violation", "valid_warned"), false);
+assert.equal(alertStatusFor("valid_penalty"), "confirmed");
+assert.equal(alertStatusFor("analysis_error"), "dismissed");
+assert.equal(caseSummary({ managerVerdict: "", ownerVerdict: "", resolution: "" }).state, "waiting_manager");
+assert.equal(caseSummary({ managerVerdict: "not_violation", ownerVerdict: "", resolution: "" }).state, "waiting_owner");
+assert.equal(caseSummary({ managerVerdict: "not_violation", ownerVerdict: "valid_warned", resolution: "" }).state, "waiting_owner", "اختلاف لم يؤكّده المالك: لم يُحسم");
+assert.equal(finalVerdict({ managerVerdict: "not_violation", ownerVerdict: "valid_warned", resolution: "" }), null);
+assert.equal(caseSummary({ managerVerdict: "not_violation", ownerVerdict: "valid_warned", resolution: "owner_decided" }).state, "dispute");
+assert.equal(finalVerdict({ managerVerdict: "not_violation", ownerVerdict: "valid_warned", resolution: "owner_decided" }), "valid_warned", "كلمة المالك النهائية");
+assert.equal(finalVerdict({ managerVerdict: "valid_warned", ownerVerdict: "", resolution: "manager_default" }), "valid_warned");
+assert.equal(caseSummary({ managerVerdict: "valid_warned", ownerVerdict: "valid_penalty", resolution: "agreed" }).state, "agreed");
+const d = (status: string, managerVerdict = "", ownerVerdict = "", resolution = "") => ({ status, managerVerdict, ownerVerdict, resolution });
+assert.deepEqual(
+  violationCaseStats(
+    [1, 2, 3, 4, 5].map((id) => ({ id, alertType: "staff_phone" })).concat([{ id: 6, alertType: "dirty_table" }]),
+    new Map([
+      [1, d("filtered")],
+      [2, d("open")],
+      [3, d("acked", "not_violation")],
+      [4, d("acked", "not_violation", "valid_warned", "owner_decided")],
+      [5, d("acked", "valid_warned", "valid_warned", "agreed")],
+      [6, d("open")],
+    ]),
+  ),
+  { total: 5, waitingOwner: 1, waitingManager: 1, disputes: 1, agreed: 1, filtered: 1 },
+);
 
 /* ── حد التكلفة ── */
 assert.equal(capNearlyReached(79, 100), false);

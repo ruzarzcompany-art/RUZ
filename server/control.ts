@@ -49,6 +49,17 @@ import {
 } from "./routes/surveillance.js";
 import { isoDateInZone, safeTimeZone, wallPartsInZone } from "./time.js";
 import { VISION_MODEL, onShiftEmployees } from "./vision.js";
+import {
+  OWNER_DECISION_HOURS,
+  VERDICT_LABELS,
+  alertStatusFor,
+  asVerdict,
+  caseSummary,
+  disputeAdvice,
+  secondLook,
+  verdictsAgree,
+  type Verdict,
+} from "./violations.js";
 
 /* ── القواميس ─────────────────────────────────────────────────── */
 
@@ -450,10 +461,36 @@ export function managerActionStats(
   alerts: Array<{ id: number; alertType: string }>,
   dispatchOf: Map<number, Pick<DispatchRow, "managerAction" | "managerActionBy" | "ackNote" | "ackByName" | "ackTier">>,
 ) {
-  const required = alerts.filter((a) => needsManagerAction(a.alertType));
+  const required = alerts.filter(
+    (a) => needsManagerAction(a.alertType) && (dispatchOf.get(a.id) as { status?: string } | undefined)?.status !== "filtered",
+  );
   const recorded = required.filter((a) => managerActionCell(a.alertType, dispatchOf.get(a.id)).state === "done").length;
   const drawer = required.filter((a) => a.alertType === "drawer_no_sale" || a.alertType === "cash_difference");
   return { required: required.length, recorded, missing: required.length - recorded, drawer: drawer.length };
+}
+
+/** أعداد حالات مخالفات الموظفين حسب مرحلتها. */
+export function violationCaseStats(
+  alerts: Array<{ id: number; alertType: string }>,
+  dispatchOf: Map<number, Pick<DispatchRow, "status" | "managerVerdict" | "ownerVerdict" | "resolution">>,
+) {
+  const out = { total: 0, waitingOwner: 0, waitingManager: 0, disputes: 0, agreed: 0, filtered: 0 };
+  for (const a of alerts) {
+    if (!isStaffViolation(a.alertType)) continue;
+    const d = dispatchOf.get(a.id);
+    if (!d) continue;
+    out.total += 1;
+    if (d.status === "filtered") {
+      out.filtered += 1;
+      continue;
+    }
+    const state = caseSummary(d).state;
+    if (state === "waiting_owner") out.waitingOwner += 1;
+    else if (state === "waiting_manager") out.waitingManager += 1;
+    else if (state === "dispute") out.disputes += 1;
+    else if (state === "agreed") out.agreed += 1;
+  }
+  return out;
 }
 
 /** خانة «إجراء مدير المطعم» في ملف اليوم: ما كتبه، أو أنه مطلوب ولم يُكتب. */
@@ -531,6 +568,13 @@ export async function violationsReportHtml(branch: BranchRow, date: string): Pro
   };
 
   const actionStats = managerActionStats(shown, dispatchOf);
+  const [ownerRecipient] = await db
+    .select({ id: controlRecipients.id })
+    .from(controlRecipients)
+    .where(and(eq(controlRecipients.branchId, branch.id), eq(controlRecipients.tier, "owner"), eq(controlRecipients.isActive, true)))
+    .orderBy(asc(controlRecipients.id))
+    .limit(1);
+  const cases = violationCaseStats(shown, dispatchOf);
   const mutes = await learnedMutes(branch.id).catch(() => []);
   const muteCameras = mutes.map((m) => m.cameraId).filter((id): id is number => id !== null);
   const cameraRows = muteCameras.length
@@ -544,7 +588,25 @@ export async function violationsReportHtml(branch: BranchRow, date: string): Pro
     const d = dispatchOf.get(a.id);
     const wanted = a.suggestedAction || ALERT_TYPES[a.alertType]?.action || "";
     const taken = managerActionCell(a.alertType, d);
-    const done = taken.state === "done" ? `<b>${esc(taken.text)}</b>` : `<span class="${taken.state === "missing" ? "sus" : ""}">${esc(taken.text)}</span>`;
+    let done = taken.state === "done" ? `<b>${esc(taken.text)}</b>` : `<span class="${taken.state === "missing" ? "sus" : ""}">${esc(taken.text)}</span>`;
+    if (isStaffViolation(a.alertType) && d) {
+      if (d.status === "filtered") {
+        done = `<span class="ok">استبعده الفحص الثاني ولم يُرسل</span>${d.aiCheckNote ? `<br><small>${esc(d.aiCheckNote)}</small>` : ""}`;
+      } else {
+        const summary = caseSummary(d);
+        const open = summary.state === "waiting_owner" || (summary.state === "waiting_manager" && d.ownerVerdict === "");
+        done = [
+          `<b class="${summary.state === "dispute" || summary.state === "waiting_owner" ? "sus" : ""}">${esc(summary.text)}</b>`,
+          d.managerAction ? `ملاحظة المدير: ${esc(d.managerAction)}` : "",
+          d.ownerNote ? `ملاحظتك: ${esc(d.ownerNote)}` : "",
+          d.aiCheckNote ? `<small>الفحص الثاني: ${esc(d.aiCheckNote)}</small>` : "",
+          d.aiAdvice ? `<small>رأي النظام: ${esc(d.aiAdvice)}</small>` : "",
+          !d.resolution && ownerRecipient && open ? `<a href="${esc(`${publicBaseUrl()}/app/ack/?t=${ackToken(d.id, ownerRecipient.id)}`)}">افتح الحالة واحسمها</a>` : "",
+        ]
+          .filter(Boolean)
+          .join("<br>");
+      }
+    }
     return `<tr><td>${esc(hhmm(a.occurredAt, branch.timezone))}</td><td><b>${esc(label(a.alertType))}</b>${a.isSuspicion ? '<br><small class="sus">اشتباه — يُراجع المقطع</small>' : ""}</td><td>${esc(a.location)}</td><td>${esc(names || a.peopleNote.split("|")[0] || "—")}</td><td>${esc(a.details)}</td><td>${esc(wanted)}</td><td>${done}</td><td class="shots">${imgs.map((src) => `<img src="${src}" alt="">`).join("")}</td></tr>`;
   };
   const table = (title: string, list: typeof shown, empty: string) =>
@@ -565,6 +627,11 @@ td img{width:220px;max-width:40vw;border-radius:6px}.shots img{display:block;mar
 <p>كبيرة: <b>${major.length}</b> · مخالفات العمال: <b>${staff.length}</b> · الخدمة والطاولات: <b>${service.length}</b></p>
 <p>${chips(countBy(shown))}</p>
 <p>حالات تتطلب إجراء مدير المطعم: <b>${actionStats.required}</b> · سُجّل الإجراء: <b>${actionStats.recorded}</b> · <span class="${actionStats.missing ? "sus" : "ok"}">بلا إجراء: <b>${actionStats.missing}</b></span></p>
+${
+    cases.total
+      ? `<p>مخالفات الموظفين: بانتظار حسمك <b class="${cases.waitingOwner ? "sus" : ""}">${cases.waitingOwner}</b> · اختلاف مع المدير <b>${cases.disputes}</b> · متفق عليها <b>${cases.agreed}</b> · استبعدها الفحص الثاني <b>${cases.filtered}</b></p>`
+      : ""
+  }
 <div class="major">${table("الحالات الكبيرة (سرقة / هدر / فروقات)", major, "لا حالات كبيرة اليوم.")}</div>
 <h2>المخالفات حسب الموظف</h2>${
     perEmployee.size
@@ -720,7 +787,11 @@ function alertMessage(input: {
     people ? `👤 ${people}` : "",
     alert.confidence && alert.confidence !== "high" ? `الدقة: ${CONFIDENCE_AR[alert.confidence] ?? alert.confidence}` : "",
     action ? `\n✅ المطلوب: ${action}` : "",
-    recipient.tier === "manager" && needsManagerAction(alert.alertType) ? "✍️ افتح الرابط واكتب الإجراء الذي اتخذته — يظهر للمالك في تقرير اليوم." : "",
+    recipient.tier === "manager" && isStaffViolation(alert.alertType)
+      ? "✍️ افتح الرابط وشاهد الصورة، ثم اختر: مخالفة صحيحة أم ليست مخالفة أم خطأ في التحليل، واكتب ملاحظتك. المالك يرى حكمك ويحسم."
+      : recipient.tier === "manager" && needsManagerAction(alert.alertType)
+        ? "✍️ افتح الرابط واكتب الإجراء الذي اتخذته — يظهر للمالك في تقرير اليوم."
+        : "",
     `\n📷 الصورة والتأكيد: ${publicBaseUrl()}/app/ack/?t=${ackToken(input.dispatchId, recipient.id)}`,
   ]
     .filter(Boolean)
@@ -829,7 +900,9 @@ export const LEARN_DISMISS_RATIO = 0.8;
  * إجراء المدير لا تُكتم أبداً مهما كان التصنيف.
  */
 export function learnedUnimportant(alertType: string, reviewed: number, dismissed: number): boolean {
-  if (MAJOR_TYPES.has(alertType) || needsManagerAction(alertType)) return false;
+  // مخالفات الموظفين تُتعلَّم (حالتها لا تتغيّر إلا باتفاق المالك والمدير أو بحسم المالك)؛
+  // الدرج والنقد وسائر الحالات الكبيرة لا تُكتم أبداً.
+  if (MAJOR_TYPES.has(alertType) || (needsManagerAction(alertType) && !isStaffViolation(alertType))) return false;
   return reviewed >= LEARN_MIN_REVIEWED && dismissed / reviewed >= LEARN_DISMISS_RATIO;
 }
 
@@ -853,6 +926,11 @@ export async function learnedMutes(branchId: number, now = new Date()) {
     )
     .groupBy(surveillanceAlerts.alertType, surveillanceAlerts.cameraId);
   return rows.filter((r) => learnedUnimportant(r.alertType, r.reviewed, r.dismissed));
+}
+
+/** مخالفة موظف تمرّ بالفحص الثاني ثم حكم المدير ثم حسم المالك؟ */
+export function isStaffViolation(alertType: string): boolean {
+  return ROUTES[alertType]?.violation === true;
 }
 
 /** هل يُطلب من مدير المطعم كتابة إجرائه لهذا النوع؟ */
@@ -891,6 +969,16 @@ export async function startDispatch(alertId: number): Promise<void> {
 
     const [branch] = await db.select().from(branches).where(eq(branches.id, alert.branchId));
     if (!branch) return;
+
+    // مخالفة موظف: لا تُرسل الآن. تنتظر الفحص الثاني للصورة في الدورة التالية
+    // (verifyPendingViolations) فلا يصل المدير إلا ما لم تنفه الصورة.
+    if (route.violation) {
+      await db
+        .insert(controlDispatches)
+        .values({ alertId, branchId: alert.branchId, currentTier: route.first, escalates: route.escalate, status: "verifying", nextEscalateAt: null })
+        .onConflictDoNothing({ target: controlDispatches.alertId });
+      return;
+    }
 
     const [dispatch] = await db
       .insert(controlDispatches)
@@ -1008,6 +1096,8 @@ export async function acknowledge(input: {
   recipientId?: number | null;
   name?: string;
   note?: string;
+  /** حكم مدير المطعم في مخالفة موظف */
+  verdict?: Verdict | null;
 }): Promise<{ ok: boolean; already: boolean; error?: string }> {
   const db = getDb();
   const [dispatch] = await db.select().from(controlDispatches).where(eq(controlDispatches.id, input.dispatchId));
@@ -1026,7 +1116,14 @@ export async function acknowledge(input: {
   if (tier === "manager" && note) {
     await db
       .update(controlDispatches)
-      .set({ managerAction: note, managerActionBy: name, managerActionAt: new Date(), updatedAt: new Date() })
+      .set({
+        managerAction: note,
+        managerActionBy: name,
+        managerActionAt: new Date(),
+        // الحكم لا يُغيَّر بعد أن يحسم المالك الحالة
+        ...(input.verdict && !dispatch.resolution ? { managerVerdict: input.verdict } : {}),
+        updatedAt: new Date(),
+      })
       .where(eq(controlDispatches.id, dispatch.id));
   }
   if (dispatch.status === "acked") return { ok: true, already: true };
@@ -1044,6 +1141,183 @@ export async function acknowledge(input: {
     })
     .where(eq(controlDispatches.id, dispatch.id));
   return { ok: true, already: false };
+}
+
+/* ── مخالفات الموظفين: الفحص الثاني، حكم المدير، حسم المالك ──── */
+
+/** أقصى انتظار لربط صورة الحالة قبل إرسالها بلا فحص ثانٍ. */
+const VERIFY_MAX_WAIT_MS = 3 * 60_000;
+
+/**
+ * يفحص المخالفات المنتظرة فحصاً ثانياً بالصورة ثم يرسل ما لم تنفه لمدير المطعم.
+ * ما تنفيه الصورة بوضوح يُحفظ «filtered»: لا يُرسل ويبقى في ملف اليوم.
+ * تعذّر الفحص (لا صورة، خطأ في النموذج) لا يحجب التنبيه: يُرسل للمدير ليحكم.
+ */
+export async function verifyPendingViolations(limit = 6): Promise<{ sent: number; filtered: number }> {
+  const db = getDb();
+  const rows = await db
+    .select({ dispatch: controlDispatches, alert: surveillanceAlerts, branch: branches })
+    .from(controlDispatches)
+    .innerJoin(surveillanceAlerts, eq(surveillanceAlerts.id, controlDispatches.alertId))
+    .innerJoin(branches, eq(branches.id, controlDispatches.branchId))
+    .where(eq(controlDispatches.status, "verifying"))
+    .orderBy(asc(controlDispatches.createdAt))
+    .limit(limit);
+  let sent = 0;
+  let filtered = 0;
+  for (const { dispatch, alert, branch } of rows) {
+    const payload = await alertFramePayload(alert.id).catch(() => null);
+    const waited = Date.now() - dispatch.createdAt.getTime();
+    if (!payload?.image && waited < VERIFY_MAX_WAIT_MS) continue;
+
+    // حجز ذرّي حتى لا تفحصها دورتان معاً
+    const [claimed] = await db
+      .update(controlDispatches)
+      .set({ status: "open", updatedAt: new Date() })
+      .where(and(eq(controlDispatches.id, dispatch.id), eq(controlDispatches.status, "verifying")))
+      .returning({ id: controlDispatches.id });
+    if (!claimed) continue;
+
+    let check: { verdict: "yes" | "no" | "unsure"; note: string } = { verdict: "unsure", note: "" };
+    if (payload?.image) {
+      check = await secondLook(VISION_MODEL, alert.alertType, alert.details, payload.image).catch((error) => {
+        console.error("[control] تعذّر الفحص الثاني للمخالفة", alert.id, error instanceof Error ? error.message : error);
+        return { verdict: "unsure" as const, note: "" };
+      });
+    }
+    if (check.verdict === "no") {
+      await db
+        .update(controlDispatches)
+        .set({ status: "filtered", aiCheck: "no", aiCheckNote: check.note, nextEscalateAt: null, updatedAt: new Date() })
+        .where(eq(controlDispatches.id, dispatch.id));
+      filtered += 1;
+      continue;
+    }
+
+    const route = ROUTES[alert.alertType] ?? { first: "manager" as Tier, escalate: true };
+    const settings = await controlSettingsFor(branch.id);
+    const zone = await alertZone(alert, route);
+    let tier: Tier | null = route.first;
+    let delivered = false;
+    while (tier) {
+      const result = await sendTier({ dispatch, alert, branch, tier, zone, escalatedFrom: null, waitedMinutes: 0 });
+      if (result.eligible > 0) {
+        delivered = true;
+        break;
+      }
+      tier = nextTier(tier);
+    }
+    const window = tier ? ackWindowMinutes(tier, route, settings) : null;
+    await db
+      .update(controlDispatches)
+      .set({
+        currentTier: tier ?? "owner",
+        status: delivered ? "open" : "exhausted",
+        aiCheck: check.verdict,
+        aiCheckNote: check.note,
+        nextEscalateAt: delivered && window !== null ? new Date(Date.now() + window * 60_000) : null,
+        updatedAt: new Date(),
+      })
+      .where(eq(controlDispatches.id, dispatch.id));
+    if (delivered) sent += 1;
+  }
+  return { sent, filtered };
+}
+
+async function settleCase(dispatch: DispatchRow, resolution: "agreed" | "owner_decided" | "manager_default", verdict: Verdict, note: string) {
+  const db = getDb();
+  await db.update(controlDispatches).set({ resolution, updatedAt: new Date() }).where(eq(controlDispatches.id, dispatch.id));
+  await db
+    .update(surveillanceAlerts)
+    .set({ status: alertStatusFor(verdict), reviewNote: note.slice(0, 1000), reviewedAt: new Date(), updatedAt: new Date() })
+    .where(eq(surveillanceAlerts.id, dispatch.alertId));
+}
+
+/**
+ * حكم المالك. إن وافق المدير (أو لم يحكم المدير بعد) اعتُمد فوراً. إن خالفه
+ * ولم يؤكّد، يُرجَع رأي النظام ونصيحته ولا يُحسم شيء؛ ثم يحسم المالك بـ confirm.
+ */
+export async function submitOwnerVerdict(input: {
+  dispatchId: number;
+  verdict: Verdict;
+  note: string;
+  confirm: boolean;
+}): Promise<{ ok: boolean; error?: string; settled: boolean; disagreement: boolean; advice: string }> {
+  const db = getDb();
+  const [row] = await db
+    .select({ dispatch: controlDispatches, alert: surveillanceAlerts })
+    .from(controlDispatches)
+    .innerJoin(surveillanceAlerts, eq(surveillanceAlerts.id, controlDispatches.alertId))
+    .where(eq(controlDispatches.id, input.dispatchId));
+  if (!row) return { ok: false, error: "التنبيه غير موجود", settled: false, disagreement: false, advice: "" };
+  const { dispatch, alert } = row;
+  const note = input.note.trim().slice(0, 500);
+  const manager = asVerdict(dispatch.managerVerdict);
+  const ownerLine = `المالك: ${VERDICT_LABELS[input.verdict]}${note ? ` — ${note}` : ""}`;
+  const managerLine = manager ? ` | المدير: ${VERDICT_LABELS[manager]}${dispatch.managerAction ? ` — ${dispatch.managerAction}` : ""}` : "";
+
+  await db
+    .update(controlDispatches)
+    .set({ ownerVerdict: input.verdict, ownerNote: note, ownerVerdictAt: new Date(), updatedAt: new Date() })
+    .where(eq(controlDispatches.id, dispatch.id));
+
+  if (!manager || verdictsAgree(manager, input.verdict)) {
+    await settleCase(dispatch, manager ? "agreed" : "owner_decided", input.verdict, ownerLine + managerLine);
+    return { ok: true, settled: true, disagreement: false, advice: "" };
+  }
+  if (input.confirm) {
+    await settleCase(dispatch, "owner_decided", input.verdict, ownerLine + managerLine);
+    return { ok: true, settled: true, disagreement: true, advice: dispatch.aiAdvice };
+  }
+  // اختلاف لم يُحسم: رأي النظام استشاري، ويُحفظ ليظهر في ملف اليوم
+  let advice = dispatch.aiAdvice;
+  if (!advice) {
+    const image = (await alertFramePayload(alert.id).catch(() => null))?.image ?? null;
+    advice = await disputeAdvice({
+      model: VISION_MODEL,
+      label: ALERT_TYPES[alert.alertType]?.label ?? alert.alertType,
+      details: alert.details,
+      aiCheckNote: dispatch.aiCheckNote,
+      manager,
+      managerNote: dispatch.managerAction,
+      owner: input.verdict,
+      ownerNote: note,
+      imageDataUrl: image,
+    }).catch((error) => {
+      console.error("[control] تعذّر رأي النظام في الاختلاف", dispatch.id, error instanceof Error ? error.message : error);
+      return "";
+    });
+    if (advice) await db.update(controlDispatches).set({ aiAdvice: advice }).where(eq(controlDispatches.id, dispatch.id));
+  }
+  return { ok: true, settled: false, disagreement: true, advice };
+}
+
+/** ما حكم فيه المدير ولم يحسمه المالك خلال المهلة يُعتمد فيه رأي المدير مؤقتاً. */
+export async function settleStaleCases(limit = 20): Promise<number> {
+  const db = getDb();
+  const before = new Date(Date.now() - OWNER_DECISION_HOURS * 3600_000);
+  const rows = await db
+    .select()
+    .from(controlDispatches)
+    .where(
+      and(
+        eq(controlDispatches.resolution, ""),
+        sql`${controlDispatches.managerVerdict} <> ''`,
+        isNotNull(controlDispatches.managerActionAt),
+        lte(controlDispatches.managerActionAt, before),
+      ),
+    )
+    .limit(limit);
+  let settled = 0;
+  for (const dispatch of rows) {
+    const verdict = asVerdict(dispatch.managerVerdict);
+    if (!verdict) continue;
+    // إن كان المالك قد اختار ولم يؤكّد بعد الاختلاف فلا يُعتمد رأي المدير تلقائياً
+    if (dispatch.ownerVerdict) continue;
+    await settleCase(dispatch, "manager_default", verdict, `اعتُمد رأي المدير بلا مراجعة المالك: ${VERDICT_LABELS[verdict]}${dispatch.managerAction ? ` — ${dispatch.managerAction}` : ""}`);
+    settled += 1;
+  }
+  return settled;
 }
 
 /* ── تقييمات قوقل ─────────────────────────────────────────────── */
@@ -1407,6 +1681,7 @@ export async function briefFacts(branch: BranchRow, date: string) {
       reachedOwnerByEscalation: dispatches.filter((d) => d.escalates && d.currentTier === "owner").length,
     },
     managerFollowUp: { ...actionStats, cases: managerActions },
+    staffViolationCases: violationCaseStats(alerts, dispatchByAlert),
     googleReviews: {
       count: reviews.length,
       average: reviews.length ? Math.round((reviews.reduce((s, r) => s + r.rating, 0) / reviews.length) * 10) / 10 : null,
@@ -1564,7 +1839,11 @@ export async function generateBrief(branch: BranchRow, date: string, options: { 
     const followLine = follow.required
       ? `\n\n🧾 إجراءات مدير المطعم: سُجّل ${follow.recorded} من ${follow.required}${follow.missing ? ` — ${follow.missing} بلا إجراء` : ""}${follow.drawer ? ` · حالات الدرج والنقد: ${follow.drawer}` : ""}`
       : "";
-    const body = `📊 تقرير اليوم — ${branch.name} — ${date}${score !== null ? ` — التقييم ${score}/10` : ""}\n${text}${followLine}\n\n📁 ملف مخالفات اليوم بالصور وإجراء المدير لكل حالة: ${violationsReportUrl(branch.id, date)}`;
+    const vc = facts.staffViolationCases;
+    const caseLine = vc.total
+      ? `\n👥 مخالفات الموظفين: بانتظار حسمك ${vc.waitingOwner} · اختلاف مع المدير ${vc.disputes} · متفق عليها ${vc.agreed} · استبعدها الفحص الثاني ${vc.filtered}`
+      : "";
+    const body = `📊 تقرير اليوم — ${branch.name} — ${date}${score !== null ? ` — التقييم ${score}/10` : ""}\n${text}${followLine}${caseLine}\n\n📁 ملف مخالفات اليوم بالصور وإجراء المدير لكل حالة: ${violationsReportUrl(branch.id, date)}`;
     for (const owner of owners) {
       const result = await sendWhatsapp(owner.phone, body);
       if (result.ok) sent += 1;
@@ -1601,6 +1880,12 @@ export async function runControlTick(budgetMs = 22_000) {
   result.closed = escalation.closed;
   await sendPendingImages().catch((error) =>
     console.error("[control] فشل إرسال صور الحالات الكبيرة:", error instanceof Error ? error.message : error),
+  );
+  await verifyPendingViolations().catch((error) =>
+    console.error("[control] فشل الفحص الثاني للمخالفات:", error instanceof Error ? error.message : error),
+  );
+  await settleStaleCases().catch((error) =>
+    console.error("[control] فشل اعتماد الحالات المتأخرة:", error instanceof Error ? error.message : error),
   );
   await checkEdgeOffline().catch((error) =>
     console.error("[control] فشل فحص جهاز التحليل:", error instanceof Error ? error.message : error),
@@ -1728,6 +2013,7 @@ export async function controlOverview(branch: BranchRow, date: string, reviewRan
       also: route.also ?? [],
       // تنبيهات الخدمة التي تبدأ بالموظف تتوقف عند المدير ولا تصل المالك
       stopsAtManager: route.escalate && route.first === "staff",
+      secondLook: Boolean(route.violation),
       needsAction: Boolean(route.needsAction),
     })),
     recipients,

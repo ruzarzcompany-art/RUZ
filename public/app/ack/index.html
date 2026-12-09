@@ -20,13 +20,25 @@
         <p class="detail" id="details"></p>
         <p class="action" id="action"></p>
         <p class="detail" id="manager-action" hidden></p>
+        <p class="detail" id="case-summary" hidden></p>
+        <p class="detail" id="ai-check" hidden></p>
       </section>
 
       <form id="form" hidden>
+        <fieldset id="verdicts" hidden style="border:0;padding:0;margin:0 0 10px">
+          <legend style="font-weight:700;margin-bottom:6px">حكمك على الحالة</legend>
+        </fieldset>
         <label for="note" id="note-label">ماذا فعلت؟ (اختياري)</label>
         <input id="note" type="text" maxlength="300" autocomplete="off" />
         <button class="btn" id="submit" type="submit">استلمت التنبيه</button>
       </form>
+
+      <section class="panel" id="dispute" hidden>
+        <p class="meta">اختلف حكمك عن حكم مدير المطعم. هذا رأي النظام للاستئناس، والقرار لك:</p>
+        <p class="detail" id="advice" style="white-space:pre-line"></p>
+        <button class="btn" id="keep-mine" type="button">أعتمد حكمي</button>
+        <button class="btn" id="take-manager" type="button" style="margin-top:8px;background:#555">أعتمد حكم مدير المطعم</button>
+      </section>
 
       <p class="msg" id="msg" role="status" hidden></p>
     </main>
@@ -85,12 +97,96 @@
           $("note").required = true;
           $("submit").textContent = "سجّل الإجراء";
         }
+        if (data.violation) return loadViolation(data);
         if (data.acked) message(`استلمه ${data.ackByName || "أحد المستلمين"} ${data.ackAt ? time(data.ackAt) : ""}`, true);
         if (!data.acked || actionDue) $("form").hidden = false;
       }
 
+      /* ── مخالفة موظف: المدير يختار حكمه، والمالك يرى حكم المدير ويحسم ── */
+      let violation = null;
+      let isOwner = false;
+
+      function loadViolation(data) {
+        violation = data.violation;
+        isOwner = data.tier === "owner";
+        const box = $("verdicts");
+        const chosen = isOwner ? violation.ownerVerdict : violation.managerVerdict;
+        for (const option of violation.options) {
+          const label = document.createElement("label");
+          label.style.cssText = "display:block;padding:8px 0;font-weight:400";
+          const input = document.createElement("input");
+          input.type = "radio";
+          input.name = "verdict";
+          input.value = option.key;
+          input.required = true;
+          input.checked = option.key === chosen;
+          input.style.cssText = "width:auto;margin-inline-end:8px";
+          label.append(input, option.label);
+          box.append(label);
+        }
+        box.hidden = false;
+        if (violation.aiCheckNote) {
+          $("ai-check").textContent = `الفحص الثاني للصورة: ${violation.aiCheckNote}`;
+          $("ai-check").hidden = false;
+        }
+        if (isOwner || violation.resolution) {
+          $("case-summary").textContent = violation.summary;
+          $("case-summary").hidden = false;
+        }
+        $("note-label").textContent = isOwner ? "ملاحظتك (اختياري)" : "ملاحظتك: ما الذي حدث وماذا فعلت؟ (مطلوب — يراها المالك)";
+        $("note").required = !isOwner;
+        if (isOwner && violation.ownerNote) $("note").value = violation.ownerNote;
+        $("submit").textContent = isOwner ? "سجّل حكمي" : "أرسل حكمي للمالك";
+        const settled = violation.resolution === "agreed" || violation.resolution === "owner_decided";
+        const managerDone = !isOwner && violation.managerVerdict;
+        if (settled) message("حُسمت هذه الحالة.", true);
+        else if (managerDone) message("سُجّل حكمك وهو بانتظار المالك.", true);
+        else $("form").hidden = false;
+        if (isOwner && !settled && violation.aiAdvice) showDispute(violation.aiAdvice);
+      }
+
+      function showDispute(advice) {
+        $("advice").textContent = advice || "تعذّر الحصول على رأي النظام الآن؛ راجع الصورة وملاحظة المدير.";
+        $("dispute").hidden = false;
+      }
+
+      async function sendVerdict(verdict, confirm) {
+        const res = await fetch("/api/control/ack", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ t: token, note: $("note").value, verdict, confirm }),
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error);
+        return data;
+      }
+
+      async function decide(verdict, confirm) {
+        for (const id of ["submit", "keep-mine", "take-manager"]) $(id).disabled = true;
+        try {
+          const data = await sendVerdict(verdict, confirm);
+          if (isOwner && data.disagreement && !data.settled) {
+            showDispute(data.advice);
+            $("form").hidden = true;
+            message("لم تُحسم بعد: اقرأ رأي النظام ثم اختر.", false);
+          } else {
+            $("form").hidden = true;
+            $("dispute").hidden = true;
+            message(isOwner ? "حُسمت الحالة وسُجّلت في ملف اليوم." : "سُجّل حكمك وأُرسل للمالك.", true);
+          }
+        } catch (error) {
+          message(error.message || "تعذّر الحفظ، حاول مرة أخرى.", false);
+        }
+        for (const id of ["submit", "keep-mine", "take-manager"]) $(id).disabled = false;
+      }
+
+      const picked = () => document.querySelector('input[name="verdict"]:checked')?.value ?? "";
+      $("keep-mine").addEventListener("click", () => decide(picked() || violation.ownerVerdict, true));
+      $("take-manager").addEventListener("click", () => decide(violation.managerVerdict, false));
+
       $("form").addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (violation) return decide(picked(), false);
         $("submit").disabled = true;
         try {
           const res = await fetch("/api/control/ack", {

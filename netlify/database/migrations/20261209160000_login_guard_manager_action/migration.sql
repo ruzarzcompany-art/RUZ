@@ -5,4 +5,12 @@ ALTER TABLE "employees" ADD COLUMN "login_blocked" boolean DEFAULT false NOT NUL
 ALTER TABLE "control_dispatches" ADD COLUMN "manager_action" text DEFAULT '' NOT NULL;--> statement-breakpoint
 ALTER TABLE "control_dispatches" ADD COLUMN "manager_action_by" text DEFAULT '' NOT NULL;--> statement-breakpoint
 ALTER TABLE "control_dispatches" ADD COLUMN "manager_action_at" timestamp with time zone;--> statement-breakpoint
-ALTER TABLE "surveillance_settings" ADD COLUMN "cap_warned_date" text DEFAULT '' NOT NULL;
+ALTER TABLE "surveillance_settings" ADD COLUMN "cap_warned_date" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "ai_check" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "ai_check_note" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "manager_verdict" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "owner_verdict" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "owner_note" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "owner_verdict_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "ai_advice" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "control_dispatches" ADD COLUMN "resolution" text DEFAULT '' NOT NULL;

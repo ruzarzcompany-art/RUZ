@@ -2307,7 +2307,7 @@ export const controlDispatches = pgTable(
     escalates: boolean().notNull().default(true),
     /** موعد التصعيد التالي — null = لا تصعيد قادم */
     nextEscalateAt: timestamp("next_escalate_at", { withTimezone: true }),
-    /** open | acked | exhausted | closed */
+    /** verifying | open | acked | exhausted | closed | filtered */
     status: text().notNull().default("open"),
     ackAt: timestamp("ack_at", { withTimezone: true }),
     ackByRecipientId: integer("ack_by_recipient_id").references(() => controlRecipients.id, {
@@ -2320,6 +2320,20 @@ export const controlDispatches = pgTable(
     managerAction: text("manager_action").notNull().default(""),
     managerActionBy: text("manager_action_by").notNull().default(""),
     managerActionAt: timestamp("manager_action_at", { withTimezone: true }),
+    /* ── مخالفات الموظفين: فحص ثانٍ ثم رأي المدير ثم حسم المالك (server/violations.ts) ── */
+    /** نتيجة الفحص الثاني للصورة قبل الإرسال: yes | no | unsure — فارغ = لم يُفحص */
+    aiCheck: text("ai_check").notNull().default(""),
+    aiCheckNote: text("ai_check_note").notNull().default(""),
+    /** اختيار مدير المطعم: valid_warned | valid_penalty | not_violation | analysis_error */
+    managerVerdict: text("manager_verdict").notNull().default(""),
+    /** اختيار المالك بالقيم نفسها، وملاحظته */
+    ownerVerdict: text("owner_verdict").notNull().default(""),
+    ownerNote: text("owner_note").notNull().default(""),
+    ownerVerdictAt: timestamp("owner_verdict_at", { withTimezone: true }),
+    /** رأي النظام ونصيحته عند اختلاف المالك والمدير (استشاري، لا يحسم) */
+    aiAdvice: text("ai_advice").notNull().default(""),
+    /** agreed | owner_decided | manager_default — فارغ = لم تُحسم */
+    resolution: text().notNull().default(""),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

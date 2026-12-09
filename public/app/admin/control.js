@@ -283,8 +283,8 @@ function renderRoutes() {
     r.label,
     [r.first, ...(r.also ?? [])].map(tierLabel).join(" + "),
     !r.escalate ? "لا" : r.stopsAtManager ? "نعم — حتى مدير المطعم" : "نعم — حتى المالك",
-    r.minor ? "ملاحظة بسيطة (في التقرير فقط ما لم تُفعَّل)" : "فوري",
-    r.needsAction ? "مطلوب" : "—",
+    r.minor ? "ملاحظة بسيطة (في التقرير فقط ما لم تُفعَّل)" : r.secondLook ? "بعد فحص ثانٍ للصورة" : "فوري",
+    r.secondLook ? "حكم المدير ثم حسم المالك" : r.needsAction ? "مطلوب" : "—",
   ]);
   el("ct-routes").replaceChildren(table(["نوع التنبيه", "يستلمه أولاً", "يُصعَّد", "الإرسال", "إجراء المدير"], rows, ""));
 }

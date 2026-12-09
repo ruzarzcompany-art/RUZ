@@ -62,11 +62,14 @@ import {
   syncGoogleReviews,
   verifyReportSignature,
   needsManagerAction,
+  isStaffViolation,
+  submitOwnerVerdict,
   violationsReportHtml,
   violationsReportUrl,
   whatsappConfig,
   type Tier,
 } from "../control.js";
+import { VERDICTS, VERDICT_LABELS, asVerdict, caseSummary } from "../violations.js";
 import {
   ZONE_KINDS,
   edgeConfig,
@@ -458,6 +461,21 @@ controlRouter.get("/control/ack-info", async (req: Request, res: Response) => {
     needsAction: context.recipient.tier === "manager" && needsManagerAction(alert.alertType),
     managerAction: context.recipient.tier === "staff" ? "" : dispatch.managerAction,
     managerActionBy: context.recipient.tier === "staff" ? "" : dispatch.managerActionBy,
+    // مخالفة موظف: المدير يختار حكمه، والمالك يرى حكم المدير ويحسم
+    ...(isStaffViolation(alert.alertType) && context.recipient.tier !== "staff"
+      ? {
+          violation: {
+            options: VERDICTS.map((key) => ({ key, label: VERDICT_LABELS[key] })),
+            managerVerdict: dispatch.managerVerdict,
+            ownerVerdict: dispatch.ownerVerdict,
+            ownerNote: context.recipient.tier === "owner" ? dispatch.ownerNote : "",
+            aiCheckNote: dispatch.aiCheckNote,
+            aiAdvice: context.recipient.tier === "owner" ? dispatch.aiAdvice : "",
+            resolution: dispatch.resolution,
+            summary: caseSummary(dispatch).text,
+          },
+        }
+      : {}),
   });
 });
 
@@ -466,13 +484,31 @@ controlRouter.post("/control/ack", async (req: Request, res: Response) => {
   const context = await ackContext(body.t);
   if (!context) return bad(res, "الرابط غير صالح", 404);
   const note = asString(body.note, 500) ?? "";
-  if (context.recipient.tier === "manager" && needsManagerAction(context.alert.alertType) && note.trim().length < 3) {
-    return bad(res, "اكتب الإجراء الذي اتخذته قبل التأكيد");
+  const violation = isStaffViolation(context.alert.alertType);
+  const verdict = asVerdict(body.verdict);
+
+  // المالك في مخالفة موظف: حكمه يُسجَّل، ويُحسم إن وافق المدير أو أكّد بعد رأي النظام
+  if (violation && context.recipient.tier === "owner") {
+    if (!verdict) return bad(res, "اختر حكمك على الحالة");
+    if (context.dispatch.resolution === "agreed" || context.dispatch.resolution === "owner_decided") {
+      return bad(res, "هذه الحالة حُسمت من قبل");
+    }
+    const outcome = await submitOwnerVerdict({ dispatchId: context.dispatchId, verdict, note, confirm: body.confirm === true });
+    if (!outcome.ok) return bad(res, outcome.error ?? "تعذّر الحفظ");
+    await acknowledge({ dispatchId: context.dispatchId, recipientId: context.recipientId, note });
+    res.json({ ok: true, already: false, settled: outcome.settled, disagreement: outcome.disagreement, advice: outcome.advice });
+    return;
   }
+
+  if (context.recipient.tier === "manager" && needsManagerAction(context.alert.alertType) && note.trim().length < 3) {
+    return bad(res, violation ? "اكتب ملاحظتك على الحالة قبل التأكيد" : "اكتب الإجراء الذي اتخذته قبل التأكيد");
+  }
+  if (violation && context.recipient.tier === "manager" && !verdict) return bad(res, "اختر حكمك على الحالة");
   const result = await acknowledge({
     dispatchId: context.dispatchId,
     recipientId: context.recipientId,
     note,
+    verdict: violation ? verdict : null,
   });
   if (!result.ok) return bad(res, result.error ?? "تعذّر التأكيد");
   res.json({ ok: true, already: result.already });
