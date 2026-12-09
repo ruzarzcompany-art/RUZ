@@ -71,35 +71,35 @@ export async function purgeDemoData(options: {
   if (includeRecords) {
     // الترتيب لا يهم: كل المراجع بين هذه الجداول إما cascade أو set null
     await purge("attendanceLogs", () =>
-      db.delete(attendanceLogs).returning({ id: attendanceLogs.id }),
+      db.delete(attendanceLogs).returning(),
     );
-    await purge("advances", () => db.delete(advances).returning({ id: advances.id }));
+    await purge("advances", () => db.delete(advances).returning());
     await purge("overtimeRequests", () =>
-      db.delete(overtimeRequests).returning({ id: overtimeRequests.id }),
+      db.delete(overtimeRequests).returning(),
     );
     await purge("leaveRequests", () =>
-      db.delete(leaveRequests).returning({ id: leaveRequests.id }),
+      db.delete(leaveRequests).returning(),
     );
-    await purge("bonuses", () => db.delete(bonuses).returning({ id: bonuses.id }));
-    await purge("contracts", () => db.delete(contracts).returning({ id: contracts.id }));
+    await purge("bonuses", () => db.delete(bonuses).returning());
+    await purge("contracts", () => db.delete(contracts).returning());
     await purge("payrollSlips", () =>
-      db.delete(payrollSlips).returning({ id: payrollSlips.id }),
+      db.delete(payrollSlips).returning(),
     );
-    await purge("vouchers", () => db.delete(vouchers).returning({ id: vouchers.id }));
+    await purge("vouchers", () => db.delete(vouchers).returning());
     await purge("custodyItems", () =>
-      db.delete(custodyItems).returning({ id: custodyItems.id }),
+      db.delete(custodyItems).returning(),
     );
     await purge("cashierClosings", () =>
-      db.delete(cashierClosings).returning({ id: cashierClosings.id }),
+      db.delete(cashierClosings).returning(),
     );
     await purge("inventoryMovements", () =>
-      db.delete(inventoryMovements).returning({ id: inventoryMovements.id }),
+      db.delete(inventoryMovements).returning(),
     );
     await purge("documentIssues", () =>
-      db.delete(documentIssues).returning({ id: documentIssues.id }),
+      db.delete(documentIssues).returning(),
     );
     await purge("disciplinaryActions", () =>
-      db.delete(disciplinaryActions).returning({ id: disciplinaryActions.id }),
+      db.delete(disciplinaryActions).returning(),
     );
   }
 

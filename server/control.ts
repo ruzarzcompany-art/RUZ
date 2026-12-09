@@ -72,12 +72,21 @@ interface Route {
   zone?: string;
   /** يُبلَّغ حتى لو كان الحدث قديماً (مطابقات اليوم المنتهي) */
   anyAge?: boolean;
+  /** مستويات تُبلَّغ مع المستوى الأول في اللحظة نفسها (الدرج: المالك والمدير معاً) */
+  also?: Tier[];
+  /** على مدير المطعم أن يكتب الإجراء الذي اتخذه؛ يظهر في ملف اليوم */
+  needsAction?: boolean;
+  /** مخالفة موظف: مهلة المدير أطول قبل التصعيد للمالك (معالجتها تأخذ وقتاً) */
+  violation?: boolean;
 }
+
+/** مهلة مدير المطعم لتسجيل إجرائه في مخالفة موظف قبل أن تُصعَّد للمالك (دقائق). */
+export const VIOLATION_ACK_MINUTES = 30;
 
 /** من يستلم كل نوع تنبيه أولاً. الأنواع غير المذكورة تذهب للمدير بلا تصعيد. */
 export const ROUTES: Record<string, Route> = {
   // سرقات واشتباهات وخلل كبير → المالك
-  drawer_no_sale: { first: "owner", escalate: false },
+  drawer_no_sale: { first: "owner", escalate: false, also: ["manager"], needsAction: true },
   order_no_invoice: { first: "owner", escalate: false },
   table_no_invoice: { first: "owner", escalate: false, anyAge: true },
   repeated_pos: { first: "owner", escalate: false },
@@ -86,7 +95,7 @@ export const ROUTES: Record<string, Route> = {
   sales_gap: { first: "owner", escalate: false, anyAge: true },
   staff_meals_over: { first: "owner", escalate: false, anyAge: true },
   waste_gap: { first: "owner", escalate: false, anyAge: true },
-  cash_difference: { first: "owner", escalate: false, anyAge: true },
+  cash_difference: { first: "owner", escalate: false, anyAge: true, also: ["manager"], needsAction: true },
   receipt_mismatch: { first: "owner", escalate: false, anyAge: true },
   price_change: { first: "owner", escalate: false, anyAge: true },
   waste_over_limit: { first: "owner", escalate: false, anyAge: true },
@@ -103,7 +112,7 @@ export const ROUTES: Record<string, Route> = {
   // الخدمة → الموظف ثم المدير ثم المالك
   prep_overdue: { first: "staff", escalate: true, order: true, zone: "kitchen" },
   // تأخّر طلب العميل على الطاولة: تنبيه واحد للمشرف (مدير المطعم) بلا تكرار ولا تصعيد
-  customer_wait: { first: "manager", escalate: false },
+  customer_wait: { first: "staff", escalate: true, zone: "dining" },
   dirty_table: { first: "staff", escalate: true, zone: "dining" },
   table_complaint: { first: "staff", escalate: true, zone: "dining" },
   cashier_queue: { first: "staff", escalate: true, zone: "cashier" },
@@ -113,11 +122,11 @@ export const ROUTES: Record<string, Route> = {
   google_review: { first: "manager", escalate: false, anyAge: true },
   customer_left: { first: "manager", escalate: false },
   order_returned: { first: "manager", escalate: false },
-  hygiene: { first: "manager", escalate: false, minor: true },
+  hygiene: { first: "manager", escalate: true, needsAction: true, violation: true },
   // ملاحظات بسيطة
-  staff_phone: { first: "manager", escalate: false, minor: true },
-  station_left: { first: "manager", escalate: false, minor: true },
-  staff_gathering: { first: "manager", escalate: false, minor: true },
+  staff_phone: { first: "manager", escalate: true, needsAction: true, violation: true },
+  station_left: { first: "manager", escalate: true, needsAction: true, violation: true },
+  staff_gathering: { first: "manager", escalate: true, needsAction: true, violation: true },
   waste_observed: { first: "manager", escalate: false, minor: true },
   other: { first: "manager", escalate: false, minor: true },
 };
@@ -436,6 +445,33 @@ export function violationsReportUrl(branchId: number, date: string): string {
 
 const MAX_REPORT_IMAGES = 60;
 
+/** كم حالة تتطلب إجراء المدير، وكم سُجّل فيها الإجراء. */
+export function managerActionStats(
+  alerts: Array<{ id: number; alertType: string }>,
+  dispatchOf: Map<number, Pick<DispatchRow, "managerAction" | "managerActionBy" | "ackNote" | "ackByName" | "ackTier">>,
+) {
+  const required = alerts.filter((a) => needsManagerAction(a.alertType));
+  const recorded = required.filter((a) => managerActionCell(a.alertType, dispatchOf.get(a.id)).state === "done").length;
+  const drawer = required.filter((a) => a.alertType === "drawer_no_sale" || a.alertType === "cash_difference");
+  return { required: required.length, recorded, missing: required.length - recorded, drawer: drawer.length };
+}
+
+/** خانة «إجراء مدير المطعم» في ملف اليوم: ما كتبه، أو أنه مطلوب ولم يُكتب. */
+export function managerActionCell(
+  alertType: string,
+  dispatch: Pick<DispatchRow, "managerAction" | "managerActionBy" | "ackNote" | "ackByName" | "ackTier"> | undefined,
+): { state: "done" | "missing" | "none"; text: string } {
+  if (dispatch?.managerAction) {
+    return { state: "done", text: `${dispatch.managerAction}${dispatch.managerActionBy ? ` — ${dispatch.managerActionBy}` : ""}` };
+  }
+  if (dispatch?.ackNote) {
+    const who = dispatch.ackTier ? TIER_LABELS[dispatch.ackTier as Tier] ?? "" : "";
+    return { state: "done", text: `${dispatch.ackNote}${dispatch.ackByName ? ` — ${dispatch.ackByName}${who ? ` (${who})` : ""}` : ""}` };
+  }
+  if (needsManagerAction(alertType)) return { state: "missing", text: "لم يسجّل المدير إجراءً" };
+  return { state: "none", text: dispatch?.ackByName ? `استلمه ${dispatch.ackByName}` : "—" };
+}
+
 /** ملف مخالفات اليوم: صفحة واحدة للطباعة بكل الحالات مرتّبة، مع صور أهمها. */
 export async function violationsReportHtml(branch: BranchRow, date: string): Promise<string> {
   const db = getDb();
@@ -447,6 +483,10 @@ export async function violationsReportHtml(branch: BranchRow, date: string): Pro
     .where(and(eq(surveillanceAlerts.branchId, branch.id), gte(surveillanceAlerts.occurredAt, start), lt(surveillanceAlerts.occurredAt, end)))
     .orderBy(asc(surveillanceAlerts.occurredAt));
   const shown = alerts.filter((a) => a.alertType !== "camera_moved" && a.alertType !== "camera_down");
+  const dispatchRows = shown.length
+    ? await db.select().from(controlDispatches).where(inArray(controlDispatches.alertId, shown.map((a) => a.id)))
+    : [];
+  const dispatchOf = new Map(dispatchRows.map((d) => [d.alertId, d]));
   const ids = [...new Set(shown.flatMap((a) => a.employeeIds ?? []))];
   const people = ids.length ? await db.select({ id: employees.id, name: employees.fullName }).from(employees).where(inArray(employees.id, ids)) : [];
   const nameOf = new Map(people.map((p) => [p.id, p.name]));
@@ -490,15 +530,27 @@ export async function violationsReportHtml(branch: BranchRow, date: string): Pro
     return [...m.entries()].sort((x, y) => y[1] - x[1]);
   };
 
+  const actionStats = managerActionStats(shown, dispatchOf);
+  const mutes = await learnedMutes(branch.id).catch(() => []);
+  const muteCameras = mutes.map((m) => m.cameraId).filter((id): id is number => id !== null);
+  const cameraRows = muteCameras.length
+    ? await db.select({ id: surveillanceCameras.id, number: surveillanceCameras.cameraNumber }).from(surveillanceCameras).where(inArray(surveillanceCameras.id, muteCameras))
+    : [];
+  const cameraNo = new Map(cameraRows.map((c) => [c.id, c.number]));
+
   const row = (a: (typeof shown)[number]) => {
     const names = (a.employeeIds ?? []).map((id) => nameOf.get(id)).filter(Boolean).join("، ");
     const imgs = images.get(a.id) ?? [];
-    return `<tr><td>${esc(hhmm(a.occurredAt, branch.timezone))}</td><td><b>${esc(label(a.alertType))}</b>${a.isSuspicion ? '<br><small class="sus">اشتباه — يُراجع المقطع</small>' : ""}</td><td>${esc(a.location)}</td><td>${esc(names || a.peopleNote.split("|")[0] || "—")}</td><td>${esc(a.details)}</td><td class="shots">${imgs.map((src) => `<img src="${src}" alt="">`).join("")}</td></tr>`;
+    const d = dispatchOf.get(a.id);
+    const wanted = a.suggestedAction || ALERT_TYPES[a.alertType]?.action || "";
+    const taken = managerActionCell(a.alertType, d);
+    const done = taken.state === "done" ? `<b>${esc(taken.text)}</b>` : `<span class="${taken.state === "missing" ? "sus" : ""}">${esc(taken.text)}</span>`;
+    return `<tr><td>${esc(hhmm(a.occurredAt, branch.timezone))}</td><td><b>${esc(label(a.alertType))}</b>${a.isSuspicion ? '<br><small class="sus">اشتباه — يُراجع المقطع</small>' : ""}</td><td>${esc(a.location)}</td><td>${esc(names || a.peopleNote.split("|")[0] || "—")}</td><td>${esc(a.details)}</td><td>${esc(wanted)}</td><td>${done}</td><td class="shots">${imgs.map((src) => `<img src="${src}" alt="">`).join("")}</td></tr>`;
   };
   const table = (title: string, list: typeof shown, empty: string) =>
     `<h2>${esc(title)} <small>(${list.length})</small></h2>${
       list.length
-        ? `<table><thead><tr><th>الوقت</th><th>الحالة</th><th>المكان</th><th>الموظف</th><th>التفاصيل</th><th>الصورة</th></tr></thead><tbody>${list.map(row).join("")}</tbody></table>`
+        ? `<table><thead><tr><th>الوقت</th><th>الحالة</th><th>المكان</th><th>الموظف</th><th>التفاصيل</th><th>الإجراء المطلوب</th><th>إجراء مدير المطعم</th><th>الصورة</th></tr></thead><tbody>${list.map(row).join("")}</tbody></table>`
         : `<p class="ok">${esc(empty)}</p>`
     }`;
   const chips = (list: Array<[string, number]>) => list.map(([k, v]) => `<span class="chip">${esc(k)}: ${v}</span>`).join(" ");
@@ -512,6 +564,7 @@ td img{width:220px;max-width:40vw;border-radius:6px}.shots img{display:block;mar
 <h1>ملف مخالفات يوم ${esc(date)} — ${esc(branch.name)}</h1>
 <p>كبيرة: <b>${major.length}</b> · مخالفات العمال: <b>${staff.length}</b> · الخدمة والطاولات: <b>${service.length}</b></p>
 <p>${chips(countBy(shown))}</p>
+<p>حالات تتطلب إجراء مدير المطعم: <b>${actionStats.required}</b> · سُجّل الإجراء: <b>${actionStats.recorded}</b> · <span class="${actionStats.missing ? "sus" : "ok"}">بلا إجراء: <b>${actionStats.missing}</b></span></p>
 <div class="major">${table("الحالات الكبيرة (سرقة / هدر / فروقات)", major, "لا حالات كبيرة اليوم.")}</div>
 <h2>المخالفات حسب الموظف</h2>${
     perEmployee.size
@@ -522,6 +575,13 @@ td img{width:220px;max-width:40vw;border-radius:6px}.shots img{display:block;mar
   }
 ${table("مخالفات العمال", staff, "لا مخالفات للعمال اليوم.")}
 ${table("الخدمة والطاولات", service, "لا ملاحظات خدمة اليوم.")}
+${
+    mutes.length
+      ? `<h2>ما توقف إرساله بالتعلّم من تصنيفك</h2><p>${mutes
+          .map((m) => `<span class="chip">${esc(label(m.alertType))}${m.cameraId ? ` — كاميرا ${esc(cameraNo.get(m.cameraId) ?? m.cameraId)}` : ""}: استُبعد ${m.dismissed} من ${m.reviewed}</span>`)
+          .join(" ")}</p><p><small>هذه الحالات تبقى مسجّلة في هذا الملف ولا تُرسل على واتساب. تعود للإرسال تلقائياً إن صنّفتها «مهم».</small></p>`
+      : ""
+  }
 <p><small>الأسماء = من كان على رأس العمل في المكان وقتها (للمراجعة، لا تعرّف على الوجه). لا يُتّخذ إجراء قبل مراجعة المقطع. صدر ${esc(new Date().toISOString().slice(0, 16).replace("T", " "))} UTC.</small></p>
 </body></html>`;
 }
@@ -660,10 +720,30 @@ function alertMessage(input: {
     people ? `👤 ${people}` : "",
     alert.confidence && alert.confidence !== "high" ? `الدقة: ${CONFIDENCE_AR[alert.confidence] ?? alert.confidence}` : "",
     action ? `\n✅ المطلوب: ${action}` : "",
+    recipient.tier === "manager" && needsManagerAction(alert.alertType) ? "✍️ افتح الرابط واكتب الإجراء الذي اتخذته — يظهر للمالك في تقرير اليوم." : "",
     `\n📷 الصورة والتأكيد: ${publicBaseUrl()}/app/ack/?t=${ackToken(input.dispatchId, recipient.id)}`,
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+/** رسالة نظام مباشرة لمستلمي مستوى المالك (قفل حساب، حد التكلفة، النسخ الاحتياطي). */
+export async function notifyOwners(branchId: number | null, text: string): Promise<number> {
+  const db = getDb();
+  const owners = await db
+    .select()
+    .from(controlRecipients)
+    .where(
+      and(
+        eq(controlRecipients.tier, "owner"),
+        eq(controlRecipients.isActive, true),
+        ...(branchId ? [eq(controlRecipients.branchId, branchId)] : []),
+      ),
+    );
+  const phones = [...new Set(owners.map((o) => o.phone))];
+  let sent = 0;
+  for (const phone of phones) if ((await sendWhatsapp(phone, text)).ok) sent += 1;
+  return sent;
 }
 
 async function overRateLimit(recipientId: number): Promise<boolean> {
@@ -730,8 +810,54 @@ function ackWindowMinutes(tier: Tier, route: Route, settings: ControlSettings): 
   if (tier === "staff") return route.order ? settings.orderStaffAckMinutes : settings.staffAckMinutes;
   // تنبيهات الخدمة (طاولة، انتظار، طابور…) تتوقف عند المدير ولا تُصعَّد للمالك:
   // المالك يصله الكبير فقط، والخدمة تظهر له في ملف نهاية اليوم.
-  if (tier === "manager") return route.first === "staff" ? null : settings.managerAckMinutes;
+  if (tier === "manager") {
+    if (route.first === "staff") return null;
+    return route.violation ? VIOLATION_ACK_MINUTES : settings.managerAckMinutes;
+  }
   return null;
+}
+
+/* ── التعلّم من تصنيف المالك ───────────────────────────────── */
+
+export const LEARN_WINDOW_DAYS = 30;
+export const LEARN_MIN_REVIEWED = 8;
+export const LEARN_DISMISS_RATIO = 0.8;
+
+/**
+ * هل تعلّم النظام أن هذا النوع على هذه الكاميرا «غير مهم»؟ القاعدة: ثماني مراجعات
+ * على الأقل في آخر 30 يوماً، واستُبعد منها 80٪ فأكثر. الحالات الكبيرة وما يتطلب
+ * إجراء المدير لا تُكتم أبداً مهما كان التصنيف.
+ */
+export function learnedUnimportant(alertType: string, reviewed: number, dismissed: number): boolean {
+  if (MAJOR_TYPES.has(alertType) || needsManagerAction(alertType)) return false;
+  return reviewed >= LEARN_MIN_REVIEWED && dismissed / reviewed >= LEARN_DISMISS_RATIO;
+}
+
+/** ما كُتم إرساله بالتعلّم في الفرع: النوع والكاميرا وعدد المراجعات. */
+export async function learnedMutes(branchId: number, now = new Date()) {
+  const since = new Date(now.getTime() - LEARN_WINDOW_DAYS * 24 * 3600_000);
+  const rows = await getDb()
+    .select({
+      alertType: surveillanceAlerts.alertType,
+      cameraId: surveillanceAlerts.cameraId,
+      reviewed: sql<number>`count(*)::int`,
+      dismissed: sql<number>`(count(*) filter (where ${surveillanceAlerts.status} = 'dismissed'))::int`,
+    })
+    .from(surveillanceAlerts)
+    .where(
+      and(
+        eq(surveillanceAlerts.branchId, branchId),
+        gte(surveillanceAlerts.occurredAt, since),
+        inArray(surveillanceAlerts.status, ["confirmed", "dismissed"]),
+      ),
+    )
+    .groupBy(surveillanceAlerts.alertType, surveillanceAlerts.cameraId);
+  return rows.filter((r) => learnedUnimportant(r.alertType, r.reviewed, r.dismissed));
+}
+
+/** هل يُطلب من مدير المطعم كتابة إجرائه لهذا النوع؟ */
+export function needsManagerAction(alertType: string): boolean {
+  return ROUTES[alertType]?.needsAction === true;
 }
 
 function nextTier(tier: Tier): Tier | null {
@@ -752,6 +878,9 @@ export async function startDispatch(alertId: number): Promise<void> {
     if (!settings.enabled) return;
     if (route.minor && !settings.notifyMinor) return;
     if (!route.anyAge && Date.now() - alert.occurredAt.getTime() > MAX_EVENT_AGE_MS) return;
+    // التعلّم من التصنيف: ما استبعده المالك مراراً يُسجَّل ويظهر في ملف اليوم ولا يُرسل
+    const muted = await learnedMutes(alert.branchId).catch(() => []);
+    if (muted.some((m) => m.alertType === alert.alertType && m.cameraId === alert.cameraId)) return;
 
     const [anyRecipient] = await db
       .select({ id: controlRecipients.id })
@@ -781,6 +910,12 @@ export async function startDispatch(alertId: number): Promise<void> {
         break;
       }
       tier = nextTier(tier);
+    }
+    // المستويات المرافقة (الدرج: مدير المطعم مع المالك) تُبلَّغ في اللحظة نفسها
+    for (const extra of route.also ?? []) {
+      if (extra === tier) continue;
+      const result = await sendTier({ dispatch, alert, branch, tier: extra, zone, escalatedFrom: null, waitedMinutes: 0 });
+      if (result.eligible > 0) delivered = true;
     }
     const window = tier ? ackWindowMinutes(tier, route, settings) : null;
     await db
@@ -877,7 +1012,6 @@ export async function acknowledge(input: {
   const db = getDb();
   const [dispatch] = await db.select().from(controlDispatches).where(eq(controlDispatches.id, input.dispatchId));
   if (!dispatch) return { ok: false, already: false, error: "التنبيه غير موجود" };
-  if (dispatch.status === "acked") return { ok: true, already: true };
 
   let name = (input.name ?? "").slice(0, 120);
   let tier = "";
@@ -887,6 +1021,15 @@ export async function acknowledge(input: {
     name = recipient.name;
     tier = recipient.tier;
   }
+  const note = (input.note ?? "").trim().slice(0, 500);
+  // إجراء مدير المطعم يُحفظ دائماً، حتى لو سبقه المالك إلى تأكيد الاستلام
+  if (tier === "manager" && note) {
+    await db
+      .update(controlDispatches)
+      .set({ managerAction: note, managerActionBy: name, managerActionAt: new Date(), updatedAt: new Date() })
+      .where(eq(controlDispatches.id, dispatch.id));
+  }
+  if (dispatch.status === "acked") return { ok: true, already: true };
   await db
     .update(controlDispatches)
     .set({
@@ -895,7 +1038,7 @@ export async function acknowledge(input: {
       ackByRecipientId: input.recipientId ?? null,
       ackByName: name,
       ackTier: tier,
-      ackNote: (input.note ?? "").slice(0, 500),
+      ackNote: note,
       nextEscalateAt: null,
       updatedAt: new Date(),
     })
@@ -1161,6 +1304,7 @@ export async function briefFacts(branch: BranchRow, date: string) {
       .select({
         id: surveillanceAlerts.id,
         alertType: surveillanceAlerts.alertType,
+        suggestedAction: surveillanceAlerts.suggestedAction,
         occurredAt: surveillanceAlerts.occurredAt,
         isSuspicion: surveillanceAlerts.isSuspicion,
         isUrgent: surveillanceAlerts.isUrgent,
@@ -1197,6 +1341,17 @@ export async function briefFacts(branch: BranchRow, date: string) {
 
   const byType = new Map<string, number>();
   for (const a of alerts) byType.set(a.alertType, (byType.get(a.alertType) ?? 0) + 1);
+  const dispatchByAlert = new Map(dispatches.map((d) => [d.alertId, d]));
+  const actionStats = managerActionStats(alerts, dispatchByAlert);
+  const managerActions = alerts
+    .filter((a) => needsManagerAction(a.alertType))
+    .slice(0, 12)
+    .map((a) => ({
+      time: hhmm(a.occurredAt, branch.timezone),
+      type: ALERT_TYPES[a.alertType]?.label ?? a.alertType,
+      recommended: a.suggestedAction || ALERT_TYPES[a.alertType]?.action || "",
+      managerAction: managerActionCell(a.alertType, dispatchByAlert.get(a.id)).text,
+    }));
   const periods = PERIODS.map((period) => {
     const rows = alerts.filter((a) => {
       const hour = wallPartsInZone(a.occurredAt, tz).hour;
@@ -1251,6 +1406,7 @@ export async function briefFacts(branch: BranchRow, date: string) {
       ackedByOwner: byAckTier("owner"),
       reachedOwnerByEscalation: dispatches.filter((d) => d.escalates && d.currentTier === "owner").length,
     },
+    managerFollowUp: { ...actionStats, cases: managerActions },
     googleReviews: {
       count: reviews.length,
       average: reviews.length ? Math.round((reviews.reduce((s, r) => s + r.rating, 0) / reviews.length) * 10) / 10 : null,
@@ -1318,6 +1474,9 @@ function fallbackBrief(facts: BriefFacts): string {
     `التنبيهات: ${facts.alerts.total} (فورية ${facts.alerts.urgent}، اشتباهات تحتاج مراجعة ${facts.alerts.suspicions})`,
     facts.alerts.worstPeriod ? `أكثر فترة تنبيهات: ${facts.alerts.worstPeriod}` : "",
     `الاستجابة: استُلم ${facts.response.acknowledged} من ${facts.response.notified}، وصل للمالك بالتصعيد ${facts.response.reachedOwnerByEscalation}`,
+    facts.managerFollowUp.required
+      ? `إجراءات المدير: سُجّل ${facts.managerFollowUp.recorded} من ${facts.managerFollowUp.required} (الدرج والنقد: ${facts.managerFollowUp.drawer} حالة)`
+      : "",
     facts.googleReviews.count ? `تقييمات قوقل: ${facts.googleReviews.count} بمتوسط ${facts.googleReviews.average}` : "",
     facts.tableFeedback.count ? `شكاوى الطاولات: ${facts.tableFeedback.count}` : "",
     facts.tables.sessions
@@ -1336,7 +1495,7 @@ async function aiBrief(facts: BriefFacts): Promise<{ score: number | null; text:
   anthropic ??= new Anthropic();
   const message = await anthropic.messages.create({
     model: VISION_MODEL,
-    max_tokens: 1200,
+    max_tokens: 1800,
     tools: [
       {
         name: "owner_brief",
@@ -1345,7 +1504,7 @@ async function aiBrief(facts: BriefFacts): Promise<{ score: number | null; text:
           type: "object",
           properties: {
             score: { type: "number", description: "Overall day score 0-10 based only on the data." },
-            text: { type: "string", description: "Arabic brief, plain text lines, max 900 characters." },
+            text: { type: "string", description: "Arabic brief, plain text lines, max 1300 characters." },
           },
           required: ["score", "text"],
         },
@@ -1357,8 +1516,8 @@ async function aiBrief(facts: BriefFacts): Promise<{ score: number | null; text:
         role: "user",
         content: [
           "أنت مدير تشغيل مطعم تكتب للمالك تقرير نهاية اليوم على واتساب. اعتمد على الأرقام التالية فقط ولا تخترع أي رقم أو حدث.",
-          "اكتب بالعربية أسطراً قصيرة بلا تنسيق Markdown، بحد أقصى 900 حرف، بهذا الترتيب:",
-          "1) تقييم اليوم من 10 وسببه في جملة. 2) المبيعات ووقت الطلب. 3) أهم ثلاث مشاكل مرتبة بالخطورة. 4) أسوأ فترة في اليوم ولماذا. 5) سرعة استجابة الموظفين والمدير للتنبيهات. 6) ثلاثة إجراءات محددة للغد.",
+          "اكتب بالعربية أسطراً قصيرة بلا تنسيق Markdown، بحد أقصى 1300 حرف، بهذا الترتيب:",
+          "1) تقييم اليوم من 10 وسببه في جملة. 2) المبيعات ووقت الطلب. 3) أهم ثلاث مشاكل مرتبة بالخطورة. 4) أسوأ فترة في اليوم ولماذا. 5) سرعة استجابة الموظفين والمدير للتنبيهات، وما سجّله مدير المطعم من إجراءات في managerFollowUp: اذكر حالات الدرج والنقد أولاً، ولكل حالة إجراء المدير كما كتبه، ورأيك في سطر هل هو كافٍ أم ما المطلوب منه (استند إلى recommended)، ومن لم يسجّل إجراءً فاذكره صراحة. 6) ثلاثة إجراءات محددة للغد.",
           "قواعد: أي اشتباه سرقة أو مخالفة يُكتب «اشتباه يحتاج مراجعة المقطع» ولا يُتهم أي موظف بالاسم. إن غابت بيانات قسم فقل إنها غير متوفرة بدل التخمين.",
           "",
           JSON.stringify(facts),
@@ -1372,7 +1531,7 @@ async function aiBrief(facts: BriefFacts): Promise<{ score: number | null; text:
   const score = Number(raw.score);
   const text = String(raw.text ?? "").trim();
   if (!text) throw new Error("تقرير فارغ");
-  return { score: Number.isFinite(score) ? Math.min(10, Math.max(0, Math.round(score * 10) / 10)) : null, text: text.slice(0, 1500) };
+  return { score: Number.isFinite(score) ? Math.min(10, Math.max(0, Math.round(score * 10) / 10)) : null, text: text.slice(0, 2000) };
 }
 
 /** يبني التقرير الليلي ويحفظه، ويرسله لمستلمي مستوى المالك إن طُلب. */
@@ -1401,7 +1560,11 @@ export async function generateBrief(branch: BranchRow, date: string, options: { 
   let sent = 0;
   if (options.send) {
     const owners = await eligibleRecipients(branch.id, "owner", "", new Date());
-    const body = `📊 تقرير اليوم — ${branch.name} — ${date}${score !== null ? ` — التقييم ${score}/10` : ""}\n${text}\n\n📁 ملف مخالفات اليوم بالصور: ${violationsReportUrl(branch.id, date)}`;
+    const follow = facts.managerFollowUp;
+    const followLine = follow.required
+      ? `\n\n🧾 إجراءات مدير المطعم: سُجّل ${follow.recorded} من ${follow.required}${follow.missing ? ` — ${follow.missing} بلا إجراء` : ""}${follow.drawer ? ` · حالات الدرج والنقد: ${follow.drawer}` : ""}`
+      : "";
+    const body = `📊 تقرير اليوم — ${branch.name} — ${date}${score !== null ? ` — التقييم ${score}/10` : ""}\n${text}${followLine}\n\n📁 ملف مخالفات اليوم بالصور وإجراء المدير لكل حالة: ${violationsReportUrl(branch.id, date)}`;
     for (const owner of owners) {
       const result = await sendWhatsapp(owner.phone, body);
       if (result.ok) sent += 1;
@@ -1562,6 +1725,10 @@ export async function controlOverview(branch: BranchRow, date: string, reviewRan
       first: route.first,
       escalate: route.escalate,
       minor: Boolean(route.minor),
+      also: route.also ?? [],
+      // تنبيهات الخدمة التي تبدأ بالموظف تتوقف عند المدير ولا تصل المالك
+      stopsAtManager: route.escalate && route.first === "staff",
+      needsAction: Boolean(route.needsAction),
     })),
     recipients,
     dispatches: dispatches.map(({ dispatch, alert }) => ({

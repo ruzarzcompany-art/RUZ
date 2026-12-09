@@ -112,7 +112,7 @@ export async function fetchSnapshot(
   const get = (headers: Record<string, string>) =>
     fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
 
-  const basic = username
+  const basic: Record<string, string> = username
     ? { Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` }
     : {};
   let response = await get(basic);
@@ -865,6 +865,8 @@ export function latestImageKey(cameraId: number): string {
 
 /** مناطق تبقى مراقبة خارج ساعات العمل: الدخول خارج الدوام هو ما تُراقب لأجله. */
 const ALWAYS_WATCHED_ZONES = new Set(["warehouse", "back_door", "fridge"]);
+/** مناطق لا يوقف الحد اليومي تحليلها: مكان النقد والمخزون */
+const CAP_EXEMPT_ZONES = new Set(["cashier", "warehouse", "back_door"]);
 
 type CameraWithBranch = Awaited<ReturnType<typeof activeAutoCameras>>[number];
 
@@ -917,7 +919,8 @@ async function applyCostControls(rows: CameraWithBranch[], now: Date) {
       skipped.add(row.camera.id);
       continue;
     }
-    if (settings.dailyAnalysisCap > 0 && state.used >= settings.dailyAnalysisCap) {
+    // الكاشير والمستودع لا يوقفهما الحد: مراقبة الدرج أهم من سقف التكلفة
+    if (settings.dailyAnalysisCap > 0 && state.used >= settings.dailyAnalysisCap && !CAP_EXEMPT_ZONES.has(row.camera.zone)) {
       state.capped = true;
       skipped.add(row.camera.id);
       continue;
@@ -927,8 +930,36 @@ async function applyCostControls(rows: CameraWithBranch[], now: Date) {
   }
   for (const state of branchState.values()) {
     if (state.capped) await notifyCapReached(state.branch, state.settings, now).catch(() => undefined);
+    else if (capNearlyReached(state.used, state.settings.dailyAnalysisCap)) {
+      await notifyCapNear(state.branch, state.settings, state.used, now).catch(() => undefined);
+    }
   }
   return { allowed, skipped };
+}
+
+/** هل بلغ الاستهلاك 80٪ من الحد اليومي؟ */
+export function capNearlyReached(used: number, cap: number): boolean {
+  return cap > 0 && used >= Math.ceil(cap * 0.8) && used < cap;
+}
+
+async function ownersWhatsapp(branchId: number, text: string): Promise<void> {
+  const { notifyOwners } = await import("./control.js");
+  await notifyOwners(branchId, text);
+}
+
+async function notifyCapNear(
+  branch: CameraWithBranch["branch"],
+  settings: Awaited<ReturnType<typeof settingsFor>>,
+  used: number,
+  now: Date,
+) {
+  const today = isoDateInZone(now, safeTimeZone(branch.timezone));
+  if (settings.capWarnedDate === today) return;
+  await getDb().update(surveillanceSettings).set({ capWarnedDate: today }).where(eq(surveillanceSettings.branchId, branch.id));
+  await ownersWhatsapp(
+    branch.id,
+    `⚠️ تكلفة التحليل — ${branch.name}\nاستُهلك ${used} من ${settings.dailyAnalysisCap} لقطة اليوم (80٪). عند بلوغ الحد يتوقف تحليل الكاميرات حتى الغد، عدا الكاشير والمستودع. يُرفع الحد من «الحدود المعتمدة».`,
+  );
 }
 
 async function notifyCapReached(
@@ -943,7 +974,7 @@ async function notifyCapReached(
     .update(surveillanceSettings)
     .set({ capNotifiedDate: today })
     .where(eq(surveillanceSettings.branchId, branch.id));
-  const text = `بلغ الفرع ${branch.name} الحد اليومي للتحليل الآلي (${settings.dailyAnalysisCap} لقطة)، فأُوقف التحليل حتى بداية اليوم التالي للتحكم في التكلفة. التسجيل في جهاز التسجيل مستمر. يمكن رفع الحد من «الحدود المعتمدة».`;
+  const text = `بلغ الفرع ${branch.name} الحد اليومي للتحليل الآلي (${settings.dailyAnalysisCap} لقطة)، فأُوقف التحليل حتى بداية اليوم التالي للتحكم في التكلفة (الكاشير والمستودع مستمران). التسجيل في جهاز التسجيل مستمر. يمكن رفع الحد من «الحدود المعتمدة».`;
   await createAlert({
     branchId: branch.id,
     alertType: "other",
@@ -954,6 +985,7 @@ async function notifyCapReached(
     sourceRef: `cap:${branch.id}:${today}`,
   }).catch(() => undefined);
   if (settings.alertEmails) await notifyUrgent(settings.alertEmails, `الحد اليومي للتحليل — ${branch.name}`, text);
+  await ownersWhatsapp(branch.id, `⛔ ${text}`).catch(() => undefined);
 }
 
 /**

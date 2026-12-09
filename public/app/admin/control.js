@@ -87,7 +87,25 @@ function renderStatus() {
   if (settings.reviewsLastError) box.append(chip(`قوقل: ${settings.reviewsLastError}`, "badge--disputed"));
 }
 
+async function renderBackupStatus() {
+  const box = el("ct-backup-status");
+  if (!box) return;
+  const result = await api("/control/backups").catch(() => null);
+  const last = result?.ok ? result.backups.find((b) => b.finishedAt) : null;
+  const today = result?.ok ? result.backups[0] : null;
+  if (!result?.ok || !today) {
+    box.textContent = "النسخة الاحتياطية اليومية: لم تُؤخذ نسخة بعد (تعمل تلقائياً بعد منتصف الليل).";
+  } else if (last) {
+    const mb = (last.bytes / 1048576).toFixed(1);
+    box.textContent = `النسخة الاحتياطية اليومية: آخر نسخة مكتملة ${last.date} — ${last.tables} جدولاً، ${last.rows} صفاً، ${mb} م.ب (يُحتفظ بآخر 14 يوماً).${today.error ? ` آخر خطأ: ${today.error}` : ""}`;
+  } else {
+    box.textContent = `النسخة الاحتياطية اليومية: نسخة ${today.date} لم تكتمل بعد.${today.error ? ` خطأ: ${today.error}` : ""}`;
+  }
+  box.hidden = false;
+}
+
 function renderSettings() {
+  renderBackupStatus();
   const s = state.data.settings;
   el("ct-staff-min").value = s.staffAckMinutes;
   el("ct-order-min").value = s.orderStaffAckMinutes;
@@ -263,11 +281,12 @@ function renderFeedback() {
 function renderRoutes() {
   const rows = state.data.routes.map((r) => [
     r.label,
-    tierLabel(r.first),
-    r.escalate ? "نعم — حتى المالك" : "لا",
+    [r.first, ...(r.also ?? [])].map(tierLabel).join(" + "),
+    !r.escalate ? "لا" : r.stopsAtManager ? "نعم — حتى مدير المطعم" : "نعم — حتى المالك",
     r.minor ? "ملاحظة بسيطة (في التقرير فقط ما لم تُفعَّل)" : "فوري",
+    r.needsAction ? "مطلوب" : "—",
   ]);
-  el("ct-routes").replaceChildren(table(["نوع التنبيه", "يستلمه أولاً", "يُصعَّد", "الإرسال"], rows, ""));
+  el("ct-routes").replaceChildren(table(["نوع التنبيه", "يستلمه أولاً", "يُصعَّد", "الإرسال", "إجراء المدير"], rows, ""));
 }
 
 /* ── الإجراءات ─────────────────────────────────────────────────── */

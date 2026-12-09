@@ -19,10 +19,11 @@
         <p class="meta" id="meta"></p>
         <p class="detail" id="details"></p>
         <p class="action" id="action"></p>
+        <p class="detail" id="manager-action" hidden></p>
       </section>
 
       <form id="form" hidden>
-        <label for="note">ماذا فعلت؟ (اختياري)</label>
+        <label for="note" id="note-label">ماذا فعلت؟ (اختياري)</label>
         <input id="note" type="text" maxlength="300" autocomplete="off" />
         <button class="btn" id="submit" type="submit">استلمت التنبيه</button>
       </form>
@@ -73,11 +74,19 @@
         $("action").textContent = data.action;
         $("action").hidden = !data.action;
         $("alert-box").hidden = false;
-        if (data.acked) {
-          message(`استلمه ${data.ackByName || "أحد المستلمين"} ${data.ackAt ? time(data.ackAt) : ""}`, true);
-        } else {
-          $("form").hidden = false;
+        if (data.managerAction) {
+          $("manager-action").textContent = `إجراء مدير المطعم${data.managerActionBy ? ` (${data.managerActionBy})` : ""}: ${data.managerAction}`;
+          $("manager-action").hidden = false;
         }
+        // مدير المطعم يكتب إجراءه حتى لو سبقه غيره إلى تأكيد الاستلام
+        const actionDue = data.needsAction && !data.managerAction;
+        if (data.needsAction) {
+          $("note-label").textContent = "ما الإجراء الذي اتخذته؟ (مطلوب — يظهر للمالك في تقرير اليوم)";
+          $("note").required = true;
+          $("submit").textContent = "سجّل الإجراء";
+        }
+        if (data.acked) message(`استلمه ${data.ackByName || "أحد المستلمين"} ${data.ackAt ? time(data.ackAt) : ""}`, true);
+        if (!data.acked || actionDue) $("form").hidden = false;
       }
 
       $("form").addEventListener("submit", async (event) => {
@@ -92,7 +101,7 @@
           const data = await res.json();
           if (!data.ok) throw new Error(data.error);
           $("form").hidden = true;
-          message(data.already ? "سبق تأكيد استلام هذا التنبيه." : "سُجّل استلامك وتوقف التصعيد.", true);
+          message($("note").required ? "سُجّل إجراؤك وسيظهر في تقرير اليوم." : data.already ? "سبق تأكيد استلام هذا التنبيه." : "سُجّل استلامك وتوقف التصعيد.", true);
         } catch (error) {
           $("submit").disabled = false;
           message(error.message || "تعذّر التأكيد، حاول مرة أخرى.", false);

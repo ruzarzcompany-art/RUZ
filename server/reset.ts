@@ -262,6 +262,11 @@ export async function consumeResetCode(options: {
     .set({
       passwordHash: hashPassword(options.newPassword),
       mustChangePassword: false,
+      // استعادة كلمة المرور بالرمز تثبت صاحب الحساب، فتفكّ القفل المتدرّج
+      loginFailures: 0,
+      loginLockStage: 0,
+      loginLockedUntil: null,
+      loginBlocked: false,
       updatedAt: new Date(),
     })
     .where(eq(employees.id, employee.id));

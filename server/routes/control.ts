@@ -61,6 +61,7 @@ import {
   submitFeedback,
   syncGoogleReviews,
   verifyReportSignature,
+  needsManagerAction,
   violationsReportHtml,
   violationsReportUrl,
   whatsappConfig,
@@ -452,6 +453,11 @@ controlRouter.get("/control/ack-info", async (req: Request, res: Response) => {
     acked: dispatch.status === "acked",
     ackByName: dispatch.ackByName,
     ackAt: dispatch.ackAt,
+    tier: context.recipient.tier,
+    // على مدير المطعم كتابة إجرائه؛ المالك يراه هنا وفي ملف اليوم
+    needsAction: context.recipient.tier === "manager" && needsManagerAction(alert.alertType),
+    managerAction: context.recipient.tier === "staff" ? "" : dispatch.managerAction,
+    managerActionBy: context.recipient.tier === "staff" ? "" : dispatch.managerActionBy,
   });
 });
 
@@ -459,10 +465,14 @@ controlRouter.post("/control/ack", async (req: Request, res: Response) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const context = await ackContext(body.t);
   if (!context) return bad(res, "الرابط غير صالح", 404);
+  const note = asString(body.note, 500) ?? "";
+  if (context.recipient.tier === "manager" && needsManagerAction(context.alert.alertType) && note.trim().length < 3) {
+    return bad(res, "اكتب الإجراء الذي اتخذته قبل التأكيد");
+  }
   const result = await acknowledge({
     dispatchId: context.dispatchId,
     recipientId: context.recipientId,
-    note: asString(body.note, 500) ?? "",
+    note,
   });
   if (!result.ok) return bad(res, result.error ?? "تعذّر التأكيد");
   res.json({ ok: true, already: result.already });
@@ -494,6 +504,12 @@ controlRouter.get("/control/report-link", ...canRead, async (req: AuthedRequest,
   if (!branch) return bad(res, "اختر الفرع");
   const date = asDateOnly(req.query.date) ?? isoDateInZone(new Date(), safeTimeZone(branch.timezone));
   res.json({ ok: true, url: violationsReportUrl(branch.id, date) });
+});
+
+/** للإدارة: حالة النسخ الاحتياطية اليومية لقاعدة البيانات. */
+controlRouter.get("/control/backups", ...canRead, async (_req: AuthedRequest, res: Response) => {
+  const { backupHistory } = await import("../backup.js");
+  res.json({ ok: true, backups: await backupHistory().catch(() => []) });
 });
 
 /* ── شكوى الطاولة (عام، بحدود معدّل) ─────────────────────────── */
