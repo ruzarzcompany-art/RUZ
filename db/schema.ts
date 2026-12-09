@@ -100,6 +100,13 @@ export const employees = pgTable(
     /** تاريخ الانضمام للعمل */
     hiredAt: timestamp("hired_at", { withTimezone: true }),
     lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
+    /** قفل الدخول المتدرّج (server/loginGuard.ts): محاولات خاطئة في المرحلة الحالية */
+    loginFailures: integer("login_failures").notNull().default(0),
+    /** عدد مرات القفل المتتالية: 1 = قُفل 5 د، 2 = قُفل 10 د، 3 = موقوف لمراجعة المالك */
+    loginLockStage: integer("login_lock_stage").notNull().default(0),
+    loginLockedUntil: timestamp("login_locked_until", { withTimezone: true }),
+    /** موقوف حتى يفكّه المالك من ملف الموظف */
+    loginBlocked: boolean("login_blocked").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -1842,6 +1849,8 @@ export const surveillanceSettings = pgTable("surveillance_settings", {
   dailyAnalysisCap: integer("daily_analysis_cap").notNull().default(0),
   /** تاريخ آخر إشعار ببلوغ الحد اليومي (YYYY-MM-DD) — إشعار واحد في اليوم */
   capNotifiedDate: text("cap_notified_date").notNull().default(""),
+  /** تاريخ آخر تنبيه «اقتربت من الحد اليومي» (80٪) */
+  capWarnedDate: text("cap_warned_date").notNull().default(""),
   /* ── الربط مع فوديكس ── */
   /** معرّف الفرع في فوديكس (UUID) — فارغ = الفرع غير مربوط */
   foodicsBranchId: text("foodics_branch_id").notNull().default(""),
@@ -2298,7 +2307,7 @@ export const controlDispatches = pgTable(
     escalates: boolean().notNull().default(true),
     /** موعد التصعيد التالي — null = لا تصعيد قادم */
     nextEscalateAt: timestamp("next_escalate_at", { withTimezone: true }),
-    /** open | acked | exhausted | closed */
+    /** verifying | open | acked | exhausted | closed | filtered */
     status: text().notNull().default("open"),
     ackAt: timestamp("ack_at", { withTimezone: true }),
     ackByRecipientId: integer("ack_by_recipient_id").references(() => controlRecipients.id, {
@@ -2307,6 +2316,27 @@ export const controlDispatches = pgTable(
     ackByName: text("ack_by_name").notNull().default(""),
     ackTier: text("ack_tier").notNull().default(""),
     ackNote: text("ack_note").notNull().default(""),
+    /** الإجراء الذي اتخذه مدير المطعم — يُكتب من رابط التنبيه ويظهر في ملف اليوم */
+    managerAction: text("manager_action").notNull().default(""),
+    managerActionBy: text("manager_action_by").notNull().default(""),
+    managerActionAt: timestamp("manager_action_at", { withTimezone: true }),
+    /* ── مخالفات الموظفين: فحص ثانٍ ثم رأي المدير ثم حسم المالك (server/violations.ts) ── */
+    /** نتيجة الفحص الثاني للصورة قبل الإرسال: yes | no | unsure — فارغ = لم يُفحص */
+    aiCheck: text("ai_check").notNull().default(""),
+    aiCheckNote: text("ai_check_note").notNull().default(""),
+    /** اختيار مدير المطعم: valid_warned | valid_penalty | not_violation | analysis_error */
+    managerVerdict: text("manager_verdict").notNull().default(""),
+    /** الموظف صاحب المخالفة كما سمّاه مدير المطعم (الكاميرا لا تتعرّف على الوجوه) */
+    violatorEmployeeId: integer("violator_employee_id").references(() => employees.id, { onDelete: "set null" }),
+    violatorName: text("violator_name").notNull().default(""),
+    /** اختيار المالك بالقيم نفسها، وملاحظته */
+    ownerVerdict: text("owner_verdict").notNull().default(""),
+    ownerNote: text("owner_note").notNull().default(""),
+    ownerVerdictAt: timestamp("owner_verdict_at", { withTimezone: true }),
+    /** رأي النظام ونصيحته عند اختلاف المالك والمدير (استشاري، لا يحسم) */
+    aiAdvice: text("ai_advice").notNull().default(""),
+    /** agreed | owner_decided | manager_default — فارغ = لم تُحسم */
+    resolution: text().notNull().default(""),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

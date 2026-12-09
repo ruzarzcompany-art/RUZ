@@ -35,6 +35,30 @@ export function maskEmail(email: string): string {
   return `${head}${"*".repeat(Math.max(name.length - 1, 2))}@${domain}`;
 }
 
+/** يخفي الجوال في الرسائل: ‎9665•••••220 */
+export function maskPhone(phone: string): string {
+  return phone.length > 7 ? `${phone.slice(0, 4)}${"•".repeat(phone.length - 7)}${phone.slice(-3)}` : "•••";
+}
+
+/**
+ * رقم واتساب الصالح لإرسال الرمز الآن، أو null. مع المرسل الداخلي (جهاز المطعم)
+ * لا يُعتمد عليه إلا وهو متصل، وإلا بقي الرمز في قائمة الانتظار حتى تنتهي صلاحيته.
+ */
+async function whatsappTarget(rawPhone: string | null, branchId: number | null): Promise<string | null> {
+  try {
+    const { normalizePhone, whatsappConfig, waEdgeStatus, controlSettingsFor } = await import("./control.js");
+    const phone = normalizePhone(rawPhone ?? "");
+    const config = whatsappConfig();
+    if (!phone || !config.configured) return null;
+    if (config.provider !== "edge") return phone;
+    if (!branchId) return null;
+    const status = waEdgeStatus(await controlSettingsFor(branchId));
+    return status.online && status.state === "connected" ? phone : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface CreateResetResult {
   /** هل أُنشئ طلب فعلاً؟ (false = لا حساب مطابق أو تجاوز حد الطلبات) */
   created: boolean;
@@ -70,6 +94,8 @@ export async function createResetRequest(options: {
       employeeCode: employees.employeeCode,
       fullName: employees.fullName,
       email: employees.email,
+      phone: employees.phone,
+      branchId: employees.branchId,
       isActive: employees.isActive,
     })
     .from(employees)
@@ -141,6 +167,31 @@ export async function createResetRequest(options: {
   const requestId = request?.id ?? null;
   const email = (employee.email ?? "").trim();
   const mail = getMailConfig();
+  const minutes = Math.round(getResetCodeTtlSeconds() / 60);
+
+  // واتساب أولاً على جوال الموظف المسجَّل؛ إن تعذّر فالبريد
+  const phone = await whatsappTarget(employee.phone, employee.branchId);
+  if (phone) {
+    const { sendWhatsapp } = await import("./control.js");
+    const sent = await sendWhatsapp(
+      phone,
+      [
+        "🔑 رمز استعادة كلمة المرور — «سِجل»",
+        `الحساب: ${employee.employeeCode}`,
+        `الرمز: ${code}`,
+        `صالح ${minutes} دقيقة ويُستخدم مرة واحدة. إن لم تطلبه فتجاهل الرسالة.`,
+      ].join("\n"),
+    );
+    if (sent.ok) {
+      if (requestId !== null) {
+        await db
+          .update(passwordResetRequests)
+          .set({ status: "sent", deliveryChannel: "whatsapp", deliveredTo: phone, updatedAt: new Date() })
+          .where(eq(passwordResetRequests.id, requestId));
+      }
+      return { created: true, emailed: true, maskedEmail: `واتساب ${maskPhone(phone)}`, requestId, detail: "" };
+    }
+  }
 
   if (!email || !mail.configured) {
     return {
@@ -154,7 +205,6 @@ export async function createResetRequest(options: {
     };
   }
 
-  const minutes = Math.round(getResetCodeTtlSeconds() / 60);
   const result = await sendMail({
     to: email,
     subject: "رمز استعادة كلمة المرور — نظام موظفي المطعم",
@@ -257,11 +307,21 @@ export async function consumeResetCode(options: {
     return { ok: false, error: generic };
   }
 
+  const { accessProfile, PERMISSIONS } = await import("./rbac.js");
+  const canUnlockSelf = (await accessProfile({ employeeId: employee.id })).codes.includes(PERMISSIONS.employeesWrite);
+
   await db
     .update(employees)
     .set({
       passwordHash: hashPassword(options.newPassword),
       mustChangePassword: false,
+      // الرمز يثبت صاحب الحساب فيُصفَّر القفل المؤقت. أما الإيقاف بعد 15 محاولة
+      // فيبقى لمراجعة المالك، إلا لمن يملك هو صلاحية فكّ القفل (المالك نفسه)
+      // حتى لا يُحبس خارج النظام بلا أحد يفكّه.
+      loginFailures: 0,
+      loginLockStage: 0,
+      loginLockedUntil: null,
+      ...(canUnlockSelf ? { loginBlocked: false } : {}),
       updatedAt: new Date(),
     })
     .where(eq(employees.id, employee.id));

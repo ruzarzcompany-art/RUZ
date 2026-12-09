@@ -186,7 +186,25 @@ async function showEmployeeFile(employeeId) {
     }`,
   ];
 
-  setAlert(el("people-result"), lines.join(" | "), "ok");
+  const lockedUntil = employee.loginLockedUntil ? new Date(employee.loginLockedUntil) : null;
+  const locked = employee.loginBlocked || (lockedUntil && lockedUntil > new Date());
+  if (employee.loginBlocked) lines.push("🔒 الدخول موقوف بعد 15 محاولة خاطئة — يحتاج مراجعتك");
+  else if (locked) lines.push(`🔒 الدخول مقفل مؤقتاً حتى ${formatDateTime(employee.loginLockedUntil)}`);
+
+  setAlert(el("people-result"), lines.join(" | "), locked ? "error" : "ok");
+  if (locked) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn--primary btn--sm";
+    button.style.marginInlineStart = "8px";
+    button.textContent = "فكّ قفل الدخول";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      const done = await api(`/employees/${employee.id}/unlock-login`, { method: "POST" });
+      setAlert(el("people-result"), done.ok ? "فُكّ قفل الدخول. إن لم يكن الموظف هو من حاول فغيّر كلمة مروره." : done.error || "تعذّر فكّ القفل", done.ok ? "ok" : "error");
+    });
+    el("people-result").append(button);
+  }
 }
 
 /**

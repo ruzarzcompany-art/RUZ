@@ -25,6 +25,7 @@ import { clientIp, recordAudit } from "../audit.js";
 import { getSeedPassword } from "../config.js";
 import { DEMO_PURGED_FLAG, setFlag } from "../flags.js";
 import { hashPassword } from "../passwords.js";
+import { clearGuard } from "../loginGuard.js";
 import {
     accessRulesByEmployee,
     buildAccessProfile,
@@ -586,6 +587,50 @@ peopleRouter.delete(
 );
 
 /* ── تفعيل بصمة الوجه ─────────────────────────────────────────── */
+
+/**
+ * فكّ قفل الدخول بعد المحاولات الخاطئة المتكررة (مراجعة المالك).
+ * يصفّر العدّاد والمرحلة فيعود الحساب للدخول بكلمة مروره الحالية.
+ */
+peopleRouter.post(
+  "/employees/:id/unlock-login",
+  requireAuth,
+  requirePermission(PERMISSIONS.employeesWrite),
+  async (req: AuthedRequest, res: Response) => {
+    const db = getDb();
+    const employeeId = asId(req.params.id);
+    if (employeeId === null) {
+      res.status(400).json({ ok: false, error: "معرّف الموظف غير صالح" });
+      return;
+    }
+    const [before] = await db
+      .select({
+        id: employees.id,
+        loginBlocked: employees.loginBlocked,
+        loginLockStage: employees.loginLockStage,
+        loginLockedUntil: employees.loginLockedUntil,
+      })
+      .from(employees)
+      .where(eq(employees.id, employeeId))
+      .limit(1);
+    if (!before) {
+      res.status(404).json({ ok: false, error: "الموظف غير موجود" });
+      return;
+    }
+    await clearGuard(employeeId);
+    await recordAudit({
+      actorEmployeeId: req.employee!.id,
+      action: "login.unlock",
+      entityType: "employees",
+      entityId: employeeId,
+      before: { loginBlocked: before.loginBlocked, loginLockStage: before.loginLockStage },
+      after: { loginBlocked: false, loginLockStage: 0 },
+      reason: "فكّ قفل الدخول بعد مراجعة المحاولات الخاطئة",
+      ipAddress: clientIp(req),
+    });
+    res.json({ ok: true, message: "فُكّ قفل الدخول." });
+  },
+);
 
 /**
  * تفعيل/تعطيل بصمة الوجه لموظف واحد — يقابل علامة الصح في جدول الموظفين.

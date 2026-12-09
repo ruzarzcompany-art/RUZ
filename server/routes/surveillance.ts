@@ -555,6 +555,7 @@ export async function settingsFor(branchId: number) {
     analyzeOpenHoursOnly: row?.analyzeOpenHoursOnly ?? false,
     dailyAnalysisCap: row?.dailyAnalysisCap ?? 0,
     capNotifiedDate: row?.capNotifiedDate ?? "",
+    capWarnedDate: row?.capWarnedDate ?? "",
     foodicsMatchMinutes: row?.foodicsMatchMinutes ?? 3,
   };
 }

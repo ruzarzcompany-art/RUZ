@@ -13,6 +13,7 @@ import {
 import { clientIp } from "./audit.js";
 import { isValidCoordinates } from "./geo.js";
 import { hashPassword, verifyPassword } from "./passwords.js";
+import { CLEAR_GUARD, checkLogin, lockMessage, recordFailure } from "./loginGuard.js";
 import { consumeResetCode, createResetRequest } from "./reset.js";
 import {
   accessProfile,
@@ -162,8 +163,23 @@ export function createApp() {
     const invalid = () =>
       res.status(401).json({ ok: false, error: "بيانات الدخول غير صحيحة" });
 
-    if (!employee || !verifyPassword(password, employee.passwordHash)) {
+    if (!employee) {
       invalid();
+      return;
+    }
+
+    // القفل المتدرّج: يُفحص قبل كلمة المرور حتى لا يُجرَّب شيء أثناء القفل
+    const verdict = checkLogin(employee, new Date());
+    if (!verdict.allowed) {
+      res.status(429).json({ ok: false, error: lockMessage(verdict) });
+      return;
+    }
+
+    if (!verifyPassword(password, employee.passwordHash)) {
+      const next = await recordFailure(employee, clientIp(req));
+      const after = checkLogin(next, new Date());
+      if (!after.allowed) res.status(429).json({ ok: false, error: lockMessage(after) });
+      else invalid();
       return;
     }
 
@@ -179,7 +195,7 @@ export function createApp() {
 
     await db
       .update(employees)
-      .set({ lastLoginAt: new Date() })
+      .set({ lastLoginAt: new Date(), ...CLEAR_GUARD })
       .where(eq(employees.id, employee.id));
 
     // الرموز الذرّية ودرجات البنود معاً — الواجهة تخفي بناءً عليها، والخادم

@@ -268,7 +268,7 @@ export async function edgeWentSilent(config: QuietConfig, now = Date.now()): Pro
 
 /* ── بوابة المهام المجدولة ───────────────────────────────────── */
 
-export type ScheduledJob = "control-tick" | "surveillance-scan" | "foodics-sync" | "close-shifts";
+export type ScheduledJob = "control-tick" | "surveillance-scan" | "foodics-sync" | "close-shifts" | "db-backup";
 
 /**
  * تُستدعى أول كل مهمة مجدولة. true = نفّذ كالعادة. false = النظام نائم، لا تلمس
