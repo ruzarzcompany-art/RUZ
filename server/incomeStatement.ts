@@ -17,6 +17,7 @@ import { bankTransactions, cashExpenses, cashierClosings, financeSettings, foodi
 import { BANK_CATEGORIES, cardAmountGap, loadRules, norm, reconcileCard, suggestRule, txRule, vatExemptSuppliers } from "./bank.js";
 import { financeStartDate } from "./financeStart.js";
 import { closingExpenseLines, monthlySummaryFor } from "./routes/finance.js";
+import { buildAdvice, dailySales, hourlySales, type DayStat, type HourStat } from "./salesInsights.js";
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const VAT = 0.15;
@@ -39,6 +40,13 @@ export type StatementInput = {
   cardOpen: { amount: number; count: number };
   bankBalance: number | null;
   cashNet: number;
+  /** سلف الموظفين من الدرج: تُسترد من الراتب فليست مصروفاً */
+  advances?: Array<{ name: string; amount: number }>;
+  /** عدد أيام الشهر، وهل الشهر جارٍ لم يكتمل (تُحسب البنود الدورية بنسبة الأيام المقفلة) */
+  daysInMonth?: number;
+  partial?: boolean;
+  hours?: HourStat[];
+  dayStats?: DayStat[];
 };
 
 export const GROUP_LABELS: Record<string, string> = {
@@ -83,7 +91,10 @@ export function buildStatement(input: StatementInput) {
     if (a) accrualPaid.set(a.name, round2((accrualPaid.get(a.name) ?? 0) + item.amount));
     else kept.push(item);
   }
-  const accruals = input.accruals.filter((a) => a.monthly > 0).map((a) => ({ name: a.name, monthly: round2(a.monthly), paid: accrualPaid.get(a.name) ?? 0 }));
+  // شهر جارٍ: نصيب الأيام المقفلة فقط، حتى لا يُحمَّل نصف شهر مبيعات إيجارَ شهر كامل
+  const daysInMonth = input.daysInMonth ?? 30;
+  const share = input.partial && input.days > 0 ? Math.min(1, input.days / daysInMonth) : 1;
+  const accruals = input.accruals.filter((a) => a.monthly > 0).map((a) => ({ name: a.name, monthly: round2(a.monthly * share), full: round2(a.monthly), paid: accrualPaid.get(a.name) ?? 0 }));
 
   // المصاريف مجمّعة: بند ← أسطر بالاسم
   const groups = new Map<string, Map<string, number>>();
@@ -125,6 +136,7 @@ export function buildStatement(input: StatementInput) {
   const f = (n: number) => Math.round(Math.abs(n)).toLocaleString("en-US");
   const notes: Array<{ tone: "good" | "warn" | "bad" | "info"; text: string }> = [];
   if (!input.days) notes.push({ tone: "warn", text: "لا تقفيلات يومية في هذا الشهر — المبيعات صفر." });
+  if (input.partial && input.days) notes.push({ tone: "info", text: `الشهر لم يكتمل: الأرقام لـ${input.days} يوماً من ${daysInMonth}. البنود الدورية محسوبة بنسبة هذه الأيام، أما الرواتب والمصاريف فبما دُفع حتى الآن — فالنتيجة تتغيّر حتى آخر الشهر.` });
   notes.push(
     operating >= 0
       ? { tone: "good", text: `الشهر رابح من التشغيل بنحو ${f(operating)} ريال (${kpis.margin ?? 0}٪ من المبيعات).` }
@@ -139,6 +151,9 @@ export function buildStatement(input: StatementInput) {
   if (unlinked > 0) notes.push({ tone: "warn", text: `دفعات بنكية بلا فواتير بمجموع ${f(unlinked)} ريال غير محسوبة في النتيجة — صنّفها من «البنك والمطابقة».` });
   if (input.cardOpen.count) notes.push({ tone: "warn", text: `${input.cardOpen.count} عملية بطاقة بلا فاتورة ولا توجيه (${f(input.cardOpen.amount)} ريال) على عهدة المسؤول عن البطاقة.` });
   for (const a of accruals) if (a.paid > 0) notes.push({ tone: "info", text: `${a.name}: دُفع هذا الشهر ${f(a.paid)} ريال، وحُسب على الشهر نصيبه ${f(a.monthly)} فقط.` });
+  const advances = input.advances ?? [];
+  const advancesTotal = round2(advances.reduce((s, x) => s + x.amount, 0));
+  if (advancesTotal > 0) notes.push({ tone: "info", text: `سلف موظفين من الدرج ${f(advancesTotal)} ريال غير محسوبة مصروفاً — تأكد أنها خُصمت من الرواتب.` });
   const vatDue = round2(outputVat - inputVat);
   if (vatDue > 0) notes.push({ tone: "info", text: `ضريبة القيمة المضافة المستحقة عن الشهر نحو ${f(vatDue)} ريال — أبقها جانباً.` });
 
@@ -153,9 +168,25 @@ export function buildStatement(input: StatementInput) {
     totals: { grossProfit, expenses: expensesTotal, accruals: accrualsTotal, operating, otherIncome: otherIncomeTotal, net: round2(operating + otherIncomeTotal) },
     vat: { output: outputVat, input: round2(inputVat), due: vatDue },
     liquidity: { bankBalance: input.bankBalance, cashNet: input.cashNet },
-    flags: { unlinkedPayments: input.unlinkedPayments, unlinkedTotal: unlinked, ownerDraws: input.ownerDraws, cardOpen: input.cardOpen },
+    flags: { unlinkedPayments: input.unlinkedPayments, unlinkedTotal: unlinked, ownerDraws: input.ownerDraws, cardOpen: input.cardOpen, advances, advancesTotal },
     kpis,
     notes,
+    partial: Boolean(input.partial),
+    daysInMonth,
+    advice: buildAdvice({
+      salesNet,
+      salesGross: input.sales.gross,
+      purchasesNet,
+      commissions: input.commissions,
+      // مصاريف الشهر الثابتة: كل المصاريف عدا العمولات + البنود الدورية كاملة
+      fixedMonthly: round2(expensesTotal - (groupRows.find((g) => g.key === "commissions")?.total ?? 0) + accruals.reduce((s, x) => s + x.full, 0)),
+      daysInMonth,
+      daysWithSales: input.days,
+      discounts: input.sales.discounts,
+      deliveryGross: input.sales.delivery,
+      hours: input.hours ?? [],
+      days: input.dayStats ?? [],
+    }),
   };
 }
 
@@ -195,8 +226,9 @@ const addDays = (date: string, days: number) => {
   return d.toISOString().slice(0, 10);
 };
 const isSalary = (label: string) => /رواتب|راتب|salary/i.test(label);
+const isAdvance = (label: string) => /سلف/.test(label);
 
-async function monthInput(branchId: number, year: number, month: number, accruals: Accrual[]): Promise<StatementInput> {
+async function monthInput(branchId: number, year: number, month: number, accruals: Accrual[], today: string, timeZone: string): Promise<StatementInput> {
   const db = getDb();
   const monthKey = `${year}-${String(month).padStart(2, "0")}`;
   const from = `${monthKey}-01`;
@@ -275,8 +307,13 @@ async function monthInput(branchId: number, year: number, month: number, accrual
     .where(and(eq(cashExpenses.branchId, branchId), gte(cashExpenses.businessDate, from), lte(cashExpenses.businessDate, to)));
   const cashRows = [...(await closingExpenseLines(branchId, from, to)).map((r) => ({ date: r.businessDate, label: r.label, amount: r.amount })), ...legacy.map((r) => ({ date: r.date, label: r.label, amount: Number(r.amount) || 0 }))];
   const usedInvoice = new Set<number>();
+  const advances: Array<{ name: string; amount: number }> = [];
   for (const row of cashRows) {
     if (!(row.amount > 0)) continue;
+    if (isAdvance(row.label)) {
+      advances.push({ name: row.label.trim(), amount: round2(row.amount) });
+      continue;
+    }
     const hit = named.findIndex((inv, i) => !usedInvoice.has(i) && cardAmountGap(inv.net, row.amount) !== null && inv.date >= addDays(row.date, -4) && inv.date <= addDays(row.date, 4));
     if (hit >= 0) {
       usedInvoice.add(hit);
@@ -301,17 +338,22 @@ async function monthInput(branchId: number, year: number, month: number, accrual
     cardOpen: { amount: cardOpenAmount, count: cardOpenCount },
     bankBalance: inMonth.length ? inMonth[inMonth.length - 1].balance : null,
     cashNet: summary.netAmount,
+    advances,
+    daysInMonth: Number(to.slice(8, 10)),
+    partial: today >= from && today <= to,
+    hours: await hourlySales(branchId, from, to, timeZone),
+    dayStats: await dailySales(branchId, from, to),
   };
 }
 
 /** تقرير الشهر مع الشهر السابق للمقارنة (إن كان بعد بداية الحسابات). */
-export async function incomeStatement(branchId: number, year: number, month: number) {
+export async function incomeStatement(branchId: number, year: number, month: number, today: string, timeZone: string) {
   const accruals = await reportAccruals(branchId);
-  const current = buildStatement(await monthInput(branchId, year, month, accruals));
+  const current = buildStatement(await monthInput(branchId, year, month, accruals, today, timeZone));
   const prevYear = month === 1 ? year - 1 : year;
   const prevMonth = month === 1 ? 12 : month - 1;
   const start = await financeStartDate(branchId);
   const prevEnd = lastDayOf(prevYear, prevMonth);
-  const previous = !start || prevEnd >= start ? buildStatement(await monthInput(branchId, prevYear, prevMonth, accruals)) : null;
+  const previous = !start || prevEnd >= start ? buildStatement(await monthInput(branchId, prevYear, prevMonth, accruals, today, timeZone)) : null;
   return { current, previous: previous && previous.days > 0 ? previous : null, accruals, groupLabels: { ...BANK_CATEGORIES, ...GROUP_LABELS } };
 }

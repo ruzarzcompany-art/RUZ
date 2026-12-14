@@ -1044,6 +1044,7 @@
         <button class="tab" type="button" data-fin="month">إقفال الشهر</button>
         <button class="tab" type="button" data-fin="bank">البنك والمطابقة</button>
         <button class="tab" type="button" data-fin="income">تقرير الشهر</button>
+        <button class="tab" type="button" data-fin="prep">خطة التحضير</button>
       </div>
       <p id="cashbox-alert" class="alert" role="status" hidden></p>
 
@@ -1570,6 +1571,35 @@
           <div class="row row--wrap">
             <button id="inc-accrual-add" class="btn btn--ghost btn--xs" type="button">إضافة بند</button>
             <button id="inc-accrual-save" class="btn btn--primary btn--sm" type="button">حفظ البنود</button>
+          </div>
+        </section>
+      </div>
+
+      <div data-fin-tab="prep" hidden>
+        <section class="card">
+          <div class="card__head">
+            <h2 class="card__title card__title--sm">خطة التحضير اليومية</h2>
+            <div class="row row--wrap">
+              <label class="field field--sm"><span class="field__label">يوم التحضير</span><input id="prep-date" type="date" /></label>
+              <button id="prep-load" class="btn btn--ghost btn--xs" type="button">عرض</button>
+              <button id="prep-print" class="btn btn--primary btn--sm" type="button">طباعة الورقة</button>
+            </div>
+          </div>
+          <p id="prep-alert" class="alert" role="status" hidden></p>
+          <div id="prep-body"></div>
+        </section>
+        <section class="card" data-prep-manage hidden>
+          <h3 class="card__title card__title--sm">مكوّنات التحضير</h3>
+          <p class="hint">
+            اجمع الأصناف في مادة واحدة تُحضَّر: مثلاً «دجاج (حبة)» ← ربع الدجاج 0.25 ونصفه 0.5، أو «لبن (لتر)» ← كوب اللبن 0.25.
+            اكتب اسم المكوّن، ثم اسم الصنف كما في فوديكس (أو جزءاً منه)، ثم كم يأخذ الصنف الواحد من المكوّن.
+          </p>
+          <p id="prep-defaults-note" class="hint" hidden>لم تُحفظ مكوّنات بعد — الورقة تستعمل مقترحاً للدجاج (ربع 0.25، نصف 0.5). احفظ مكوّناتك لتحلّ محله.</p>
+          <datalist id="prep-item-names"></datalist>
+          <div class="table-wrap"><table class="table"><thead><tr><th>المكوّن</th><th>الصنف المبيع</th><th>نصيب الصنف من المكوّن</th><th></th></tr></thead><tbody id="prep-components"></tbody></table></div>
+          <div class="row row--wrap">
+            <button id="prep-component-add" class="btn btn--ghost btn--xs" type="button">إضافة سطر</button>
+            <button id="prep-component-save" class="btn btn--primary btn--sm" type="button">حفظ المكوّنات</button>
           </div>
         </section>
       </div>

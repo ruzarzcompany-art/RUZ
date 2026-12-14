@@ -32,6 +32,7 @@ import {
 } from "../server/finance.js";
 import { CARD_PAYMENT, cardAmountGap, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
 import { buildStatement } from "../server/incomeStatement.js";
+import { addDays, buildAdvice, buildPrepPlan, DEFAULT_COMPONENTS, hourLabel, weekdayOf } from "../server/salesInsights.js";
 import {
   MODULE_DELETE_GRADE,
   MODULE_INDEX,
@@ -834,6 +835,72 @@ check("تقرير الشهر: الربح = المبيعات بلا ضريبة �
   assert.equal(st.flags.unlinkedTotal, 6162);
   assert.equal(st.purchases.suppliers[0].share, 87.5);
   return "مبيعات 100000، ربح تشغيل 15300، ضريبة مستحقة 9750";
+});
+
+check("النصائح: مبيعات التعادل اليومية وساعات العمل وأيام الأسبوع", () => {
+  const days = Array.from({ length: 28 }, (_, i) => {
+    const date = addDays("2026-11-01", i);
+    return { date, sales: weekdayOf(date) === 5 ? 8000 : weekdayOf(date) === 1 ? 3000 : 5000, orders: 100 };
+  });
+  const hours = [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 0].map((hour) => ({ hour, sales: hour === 12 ? 3000 : hour === 13 || hour === 21 ? 30000 : 10000, orders: 50, days: 28 }));
+  const advice = buildAdvice({ salesNet: 100000, salesGross: 115000, purchasesNet: 48000, commissions: 7000, fixedMonthly: 54000, daysInMonth: 30, daysWithSales: 30, discounts: 5000, deliveryGross: 15000, hours, days });
+  const byTitle = new Map(advice.map((x) => [x.title, x.text]));
+  // التعادل: 54000 ÷ (1 − 0.55) = 120000 صافي ← ×1.15 ÷ 30 = 4600 يومياً، والمتوسط 3833
+  assert.match(byTitle.get("المبيعات اليومية المطلوبة") ?? "", /4,600/);
+  assert.match(byTitle.get("المبيعات اليومية المطلوبة") ?? "", /3,833/);
+  assert.match(byTitle.get("نسبة المشتريات") ?? "", /10,000/);
+  // آخر ساعة (12 منتصف الليل) تبيع كالمتوسط ← تمديد إلى 2 بعد منتصف الليل
+  assert.match(byTitle.get("ساعات العمل") ?? "", /زيادة العمل ساعة إلى 2 بعد منتصف الليل/);
+  assert.match(byTitle.get("ساعة الفتح") ?? "", /12 ظهراً/);
+  assert.match(byTitle.get("أيام الأسبوع") ?? "", /أقوى أيامك الجمعة/);
+  assert.match(byTitle.get("أيام الأسبوع") ?? "", /أضعفها الاثنين/);
+  assert.equal(hourLabel(13), "1 ظهراً");
+  return String(advice.length) + " نصائح";
+});
+
+check("خطة التحضير: التوقّع الموزون، هامش الأمان، والمكوّنات", () => {
+  // 35 يوم عمل: ربع الدجاج 40 يومياً و80 يوم الجمعة، ونصف الدجاج 10 ثابتة
+  const dates = Array.from({ length: 35 }, (_, i) => addDays("2026-11-06", i));
+  const items = dates.flatMap((date) => [
+    { date, name: "Quarter grill", quantity: weekdayOf(date) === 5 ? 80 : 40 },
+    { date, name: "Half grill rose rice", quantity: 10 },
+  ]);
+  const plan = buildPrepPlan({ target: "2026-12-11", openDates: dates, items, itemHours: [{ name: "Quarter grill", hour: 13, quantity: 500 }, { name: "Quarter grill", hour: 21, quantity: 300 }, { name: "Quarter grill", hour: 16, quantity: 20 }], daySales: dates.map((date) => ({ date, sales: 5000, orders: 120 })), components: DEFAULT_COMPONENTS });
+  assert.equal(plan.weekday, "الجمعة");
+  const quarter = plan.items.find((i) => i.name === "Quarter grill")!;
+  assert.equal(quarter.sameWeekday, 80);
+  assert.equal(quarter.yesterday, 40);
+  // 0.5×80 + 0.3×(6×40+80)/7 + 0.2×(26×40+4×80)/30 = 40 + 13.71 + 9.07 = 62.8 ← +10٪ = 70
+  assert.equal(quarter.forecast, 62.8);
+  assert.equal(quarter.prepare, 70);
+  assert.equal(quarter.bestWeekday, "الجمعة");
+  assert.deepEqual(quarter.peakHours, ["1 ظهراً", "9 مساءً"]);
+  const half = plan.items.find((i) => i.name === "Half grill rose rice")!;
+  assert.equal(half.prepare, 11);
+  // الدجاج بالحبة: 62.8 × 0.25 + 10 × 0.5 = 20.7 ← 23 بهامش الأمان
+  assert.equal(plan.components[0].name, "دجاج (حبة)");
+  assert.equal(plan.components[0].forecast, 20.7);
+  assert.equal(plan.components[0].prepare, 23);
+  assert.equal(plan.expected.sales, 5000);
+  return "ربع الدجاج 70 ونصفه 11 ← 23 حبة دجاج";
+});
+
+check("تقرير الشهر: الشهر الجاري يُحمَّل نصيب أيامه من البنود الدورية، والسلف خارج المصاريف", () => {
+  const st = buildStatement({
+    month: "2026-12", days: 15, daysInMonth: 30, partial: true,
+    sales: { gross: 57500, cash: 7500, card: 40000, delivery: 10000, discounts: 0, refunds: 0 },
+    invoices: [{ supplier: "مورد", net: 20000, vatExempt: false }],
+    expenses: [{ group: "salaries", name: "رواتب", amount: 10000, source: "bank", date: "2026-12-02" }],
+    commissions: 0, otherIncome: [], accruals: [{ name: "إيجار المحل", monthly: 9000, keywords: [] }],
+    unlinkedPayments: [], ownerDraws: 0, cardOpen: { amount: 0, count: 0 }, bankBalance: null, cashNet: 0,
+    advances: [{ name: "سلفة هشام", amount: 500 }],
+  });
+  assert.equal(st.accruals[0].monthly, 4500);
+  assert.equal(st.accruals[0].full, 9000);
+  assert.equal(st.totals.operating, 50000 - 20000 - 10000 - 4500);
+  assert.equal(st.flags.advancesTotal, 500);
+  assert.equal(st.totals.expenses, 10000);
+  return "نصيب 15 يوماً من الإيجار 4500، والسلفة خارج النتيجة";
 });
 
 /* ── التقرير ──────────────────────────────────────────────────── */
