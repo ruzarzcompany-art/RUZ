@@ -908,6 +908,8 @@ check("تقرير الشهر: الشهر الجاري يُحمَّل نصيب أ
   assert.equal(st.totals.operating, 50000 - 20000 - 10000 - 4500);
   assert.equal(st.flags.advancesTotal, 500);
   assert.equal(st.totals.expenses, 10000);
+  // الشهر الجاري بلا شهر مكتمل قبله: لا تُحسب مبيعات التعادل من مصاريف ناقصة
+  assert.equal(st.advice.some((x) => x.title === "المبيعات اليومية المطلوبة"), false);
   return "نصيب 15 يوماً من الإيجار 4500، والسلفة خارج النتيجة";
 });
 

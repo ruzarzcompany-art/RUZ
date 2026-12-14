@@ -178,6 +178,7 @@ export type PrepComponent = { name: string; match: string; factor: number };
 export const DEFAULT_COMPONENTS: PrepComponent[] = [
   { name: "دجاج (حبة)", match: "quarter grill", factor: 0.25 },
   { name: "دجاج (حبة)", match: "half grill", factor: 0.5 },
+  { name: "دجاج (حبة)", match: "half a grill", factor: 0.5 },
   { name: "دجاج (حبة)", match: "ربع دجاج", factor: 0.25 },
   { name: "دجاج (حبة)", match: "نص دجاج", factor: 0.5 },
   { name: "دجاج (حبة)", match: "نصف دجاج", factor: 0.5 },
