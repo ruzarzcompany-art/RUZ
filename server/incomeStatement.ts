@@ -47,6 +47,8 @@ export type StatementInput = {
   partial?: boolean;
   hours?: HourStat[];
   dayStats?: DayStat[];
+  /** مصاريف شهر كامل تُحسب بها مبيعات التعادل حين يكون الشهر جارياً (مصاريفه لم تكتمل) */
+  fixedMonthlyReference?: number | null;
 };
 
 export const GROUP_LABELS: Record<string, string> = {
@@ -122,6 +124,7 @@ export function buildStatement(input: StatementInput) {
   const salaries = groupRows.find((g) => g.key === "salaries")?.total ?? 0;
   const nonCash = round2(input.sales.card + input.sales.delivery);
 
+  const fixedMonthly = round2(expensesTotal - (groupRows.find((g) => g.key === "commissions")?.total ?? 0) + accruals.reduce((s, x) => s + x.full, 0));
   const kpis = {
     foodCost: pct(purchasesNet, salesNet),
     payroll: pct(salaries, salesNet),
@@ -173,13 +176,15 @@ export function buildStatement(input: StatementInput) {
     notes,
     partial: Boolean(input.partial),
     daysInMonth,
+    fixedMonthly,
     advice: buildAdvice({
       salesNet,
       salesGross: input.sales.gross,
       purchasesNet,
       commissions: input.commissions,
-      // مصاريف الشهر الثابتة: كل المصاريف عدا العمولات + البنود الدورية كاملة
-      fixedMonthly: round2(expensesTotal - (groupRows.find((g) => g.key === "commissions")?.total ?? 0) + accruals.reduce((s, x) => s + x.full, 0)),
+      // مصاريف الشهر الثابتة: كل المصاريف عدا العمولات + البنود الدورية كاملة. الشهر الجاري
+      // مصاريفه ناقصة (رواتب وفواتير لم تُدفع بعد) فيُحسب التعادل بمصاريف آخر شهر مكتمل، وإلا لا يُحسب
+      fixedMonthly: input.partial ? (input.fixedMonthlyReference ?? 0) : fixedMonthly,
       daysInMonth,
       daysWithSales: input.days,
       discounts: input.sales.discounts,
@@ -349,11 +354,13 @@ async function monthInput(branchId: number, year: number, month: number, accrual
 /** تقرير الشهر مع الشهر السابق للمقارنة (إن كان بعد بداية الحسابات). */
 export async function incomeStatement(branchId: number, year: number, month: number, today: string, timeZone: string) {
   const accruals = await reportAccruals(branchId);
-  const current = buildStatement(await monthInput(branchId, year, month, accruals, today, timeZone));
   const prevYear = month === 1 ? year - 1 : year;
   const prevMonth = month === 1 ? 12 : month - 1;
   const start = await financeStartDate(branchId);
   const prevEnd = lastDayOf(prevYear, prevMonth);
-  const previous = !start || prevEnd >= start ? buildStatement(await monthInput(branchId, prevYear, prevMonth, accruals, today, timeZone)) : null;
-  return { current, previous: previous && previous.days > 0 ? previous : null, accruals, groupLabels: { ...BANK_CATEGORIES, ...GROUP_LABELS } };
+  const previousRaw = !start || prevEnd >= start ? buildStatement(await monthInput(branchId, prevYear, prevMonth, accruals, today, timeZone)) : null;
+  const previous = previousRaw && previousRaw.days > 0 ? previousRaw : null;
+  const input = await monthInput(branchId, year, month, accruals, today, timeZone);
+  const current = buildStatement({ ...input, fixedMonthlyReference: previous && !previous.partial ? previous.fixedMonthly : null });
+  return { current, previous, accruals, groupLabels: { ...BANK_CATEGORIES, ...GROUP_LABELS } };
 }
