@@ -87,6 +87,22 @@ async function saveComponents(button) {
   if (res.ok) await loadPrep();
 }
 
+/** يرسل نص الخطة واتساب لمستلمي مستوى «مدير المطعم» بعد تأكيد صريح بالأسماء. */
+async function sendPlan(button) {
+  if (!state.data) return;
+  const q0 = new URLSearchParams();
+  if (state.branchId()) q0.set("branchId", state.branchId());
+  const who = await api(`/finance/prep-plan/recipients?${q0}`);
+  if (!who.ok) return setAlert(el("prep-alert"), who.error ?? "تعذّر قراءة المستلمين", "error");
+  if (!who.managers.length) return setAlert(el("prep-alert"), "لا يوجد مستلم بمستوى «مدير المطعم» لهذا الفرع — أضفه من «الرقابة والكاميرات» ← «المستلمون والتصعيد».", "warn");
+  const names = who.managers.map((m) => `${m.name} (…${m.phoneTail})`).join("، ");
+  if (!confirm(`إرسال خطة تحضير ${state.data.weekday} ${state.data.target} واتساب إلى: ${names}؟`)) return;
+  setBusy(button, true);
+  const res = await api("/finance/prep-plan/send", { method: "POST", body: { branchId: state.branchId(), date: state.data.target } });
+  setBusy(button, false);
+  setAlert(el("prep-alert"), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
+}
+
 export async function loadPrep() {
   const date = el("prep-date");
   if (!date.value) {
@@ -120,6 +136,8 @@ export function initPrepPanel({ can, branchId }) {
   el("prep-load").addEventListener("click", loadPrep);
   el("prep-date").addEventListener("change", loadPrep);
   el("prep-print").addEventListener("click", printPlan);
+  el("prep-send").addEventListener("click", (e) => sendPlan(e.currentTarget));
+  el("prep-send").hidden = !can("settlements.manage");
   el("prep-component-add").addEventListener("click", () => el("prep-components").append(componentRow()));
   el("prep-component-save").addEventListener("click", (e) => saveComponents(e.currentTarget));
   for (const node of document.querySelectorAll("[data-prep-manage]")) node.hidden = !can("settlements.manage");

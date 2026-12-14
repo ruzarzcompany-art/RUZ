@@ -5,6 +5,7 @@
  *   PUT /api/finance/income-statement/accruals        البنود الدورية (إيجار، رخص عمل…)
  *   GET /api/finance/prep-plan?date=YYYY-MM-DD        خطة تحضير يوم (الافتراضي: الغد)
  *   PUT /api/finance/prep-plan/components             مكوّنات التحضير (ربع دجاج = 0.25 حبة…)
+ *   POST /api/finance/prep-plan/send                  إرسال الخطة واتساب لمدير المطعم (مستلمو مستوى «مدير المطعم»)
  */
 
 import { Router, type Response } from "express";
@@ -13,7 +14,11 @@ import { clientIp, recordAudit } from "../audit.js";
 import { businessDateNow } from "../dayClose.js";
 import { incomeStatement, setReportAccruals, type Accrual } from "../incomeStatement.js";
 import { PERMISSIONS, requirePermission } from "../rbac.js";
-import { addDays, prepPlan, setPrepComponents, type PrepComponent } from "../salesInsights.js";
+import { and, eq } from "drizzle-orm";
+import { getDb } from "../../db/index.js";
+import { controlRecipients } from "../../db/schema.js";
+import { sendWhatsapp, whatsappConfig } from "../control.js";
+import { addDays, prepPlan, prepPlanMessages, setPrepComponents, type PrepComponent } from "../salesInsights.js";
 import { asDateOnly, asId, asNumber, asString } from "../validate.js";
 import { loadBranch } from "./surveillance.js";
 
@@ -84,4 +89,69 @@ incomeStatementRouter.put("/finance/prep-plan/components", requireAuth, requireP
   await setPrepComponents(branch.id, items);
   await recordAudit({ actorEmployeeId: req.employee!.id, action: "finance.prep_components", entityType: "branch", entityId: branch.id, after: { items }, ipAddress: clientIp(req) });
   res.json({ ok: true, message: `حُفظ ${items.length} سطراً من مكوّنات التحضير.` });
+});
+
+/** مستلمو واتساب الفعّالون لمستوى معيّن في الفرع (من «المستلمون والتصعيد»). */
+async function recipientsOf(branchId: number, tier: "manager" | "owner") {
+  const rows = await getDb()
+    .select({ name: controlRecipients.name, phone: controlRecipients.phone })
+    .from(controlRecipients)
+    .where(and(eq(controlRecipients.branchId, branchId), eq(controlRecipients.tier, tier), eq(controlRecipients.isActive, true)));
+  const seen = new Set<string>();
+  return rows.filter((r) => r.phone && !seen.has(r.phone) && seen.add(r.phone));
+}
+
+incomeStatementRouter.get("/finance/prep-plan/recipients", requireAuth, requirePermission(PERMISSIONS.monthlySummaryView), async (req: AuthedRequest, res: Response) => {
+  const branch = await loadBranch(asId(req.query.branchId) ?? req.employee?.branchId ?? null);
+  if (!branch) {
+    res.status(400).json({ ok: false, error: "اختر الفرع" });
+    return;
+  }
+  const managers = await recipientsOf(branch.id, "manager");
+  res.json({ ok: true, configured: whatsappConfig().configured, managers: managers.map((m) => ({ name: m.name, phoneTail: m.phone.slice(-4) })) });
+});
+
+incomeStatementRouter.post("/finance/prep-plan/send", requireAuth, requirePermission(PERMISSIONS.settlementsManage), async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const branch = await loadBranch(asId(body.branchId) ?? req.employee?.branchId ?? null);
+  if (!branch) {
+    res.status(400).json({ ok: false, error: "اختر الفرع" });
+    return;
+  }
+  if (!whatsappConfig().configured) {
+    res.status(400).json({ ok: false, error: "واتساب غير مضبوط في البرنامج بعد." });
+    return;
+  }
+  const managers = await recipientsOf(branch.id, "manager");
+  if (!managers.length) {
+    res.status(400).json({ ok: false, error: "لا يوجد مستلم بمستوى «مدير المطعم» لهذا الفرع — أضفه من «الرقابة والكاميرات» ← «المستلمون والتصعيد»." });
+    return;
+  }
+  const target = asDateOnly(body.date) ?? addDays(businessDateNow(branch.timezone), 1);
+  const plan = await prepPlan(branch.id, target, branch.timezone);
+  if (!plan.items.length) {
+    res.status(400).json({ ok: false, error: "لا أصناف في الخطة لهذا اليوم — لا شيء يُرسل." });
+    return;
+  }
+  const messages = prepPlanMessages(plan, branch.name);
+  const sentTo: string[] = [];
+  const failed: string[] = [];
+  for (const m of managers) {
+    let ok = true;
+    for (const text of messages) {
+      const result = await sendWhatsapp(m.phone, text);
+      if (!result.ok) {
+        ok = false;
+        failed.push(`${m.name}: ${result.error}`);
+        break;
+      }
+    }
+    if (ok) sentTo.push(m.name);
+  }
+  await recordAudit({ actorEmployeeId: req.employee!.id, action: "finance.prep_plan_send", entityType: "branch", entityId: branch.id, after: { date: target, sentTo, failed, messages: messages.length }, ipAddress: clientIp(req) });
+  if (!sentTo.length) {
+    res.status(502).json({ ok: false, error: `تعذّر الإرسال: ${failed.join(" · ")}`.slice(0, 400) });
+    return;
+  }
+  res.json({ ok: true, sentTo, failed, message: `أُرسلت خطة ${target} واتساب إلى ${sentTo.join("، ")}${failed.length ? ` — وتعذّر: ${failed.join(" · ")}` : ""}.` });
 });

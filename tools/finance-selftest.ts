@@ -32,7 +32,7 @@ import {
 } from "../server/finance.js";
 import { CARD_PAYMENT, cardAmountGap, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
 import { buildStatement } from "../server/incomeStatement.js";
-import { addDays, buildAdvice, buildPrepPlan, DEFAULT_COMPONENTS, hourLabel, weekdayOf } from "../server/salesInsights.js";
+import { addDays, buildAdvice, buildPrepPlan, DEFAULT_COMPONENTS, hourLabel, prepPlanMessages, weekdayOf } from "../server/salesInsights.js";
 import {
   MODULE_DELETE_GRADE,
   MODULE_INDEX,
@@ -882,6 +882,14 @@ check("خطة التحضير: التوقّع الموزون، هامش الأم�
   assert.equal(plan.components[0].forecast, 20.7);
   assert.equal(plan.components[0].prepare, 23);
   assert.equal(plan.expected.sales, 5000);
+  // رسالة واتساب: تحمل الكميات، وتُقسَّم عند تجاوز الحد
+  const one = prepPlanMessages(plan, "الخبر 1");
+  assert.equal(one.length, 1);
+  assert.match(one[0], /خطة تحضير يوم الجمعة 2026-12-11/);
+  assert.match(one[0], /دجاج \(حبة\): \*23\*/);
+  assert.match(one[0], /Quarter grill: \*70\*/);
+  const many = prepPlanMessages(plan, "الخبر 1", 180);
+  assert.ok(many.length > 1 && many.every((m) => m.length <= 260));
   return "ربع الدجاج 70 ونصفه 11 ← 23 حبة دجاج";
 });
 

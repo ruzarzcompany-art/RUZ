@@ -353,3 +353,34 @@ export async function prepPlan(branchId: number, target: string, timeZone: strin
   const plan = buildPrepPlan({ target, openDates: daySales.map((d) => d.date), items, itemHours: hours, daySales, components: saved.length ? saved : DEFAULT_COMPONENTS });
   return { ...plan, savedComponents: saved, usingDefaults: !saved.length, itemNames: [...new Set(items.map((i) => i.name))].sort((a, b) => a.localeCompare(b, "ar")) };
 }
+
+/** نص الخطة لواتساب، مقسّماً رسائل لا تتجاوز حد الرسالة الواحدة. */
+export function prepPlanMessages(plan: ReturnType<typeof buildPrepPlan>, branchName: string, limit = 3200): string[] {
+  const n = (v: number) => Math.round(v).toLocaleString("en-US");
+  const head = [`*خطة تحضير يوم ${plan.weekday} ${plan.target}*`, branchName ? `الفرع: ${branchName}` : "", `المبيعات المتوقعة: ${n(plan.expected.sales)} ريال (${n(plan.expected.orders)} طلباً تقريباً)`].filter(Boolean);
+  const lines: string[] = [];
+  if (plan.components.length) {
+    lines.push("", "*المكوّنات الرئيسية*");
+    for (const c of plan.components) lines.push(`• ${c.name}: *${n(c.prepare)}*`);
+  }
+  lines.push("", "*حضّر لكل صنف*");
+  plan.items.forEach((i, k) => {
+    const trend = i.trend === "up" ? ` ▲ يزيد ${Math.abs(i.trendPct)}٪` : i.trend === "down" ? ` ▼ ينقص ${Math.abs(i.trendPct)}٪` : "";
+    const peak = i.peakHours.length ? ` — الذروة ${i.peakHours.join(" و")}` : "";
+    lines.push(`${k + 1}) ${i.name}: *${n(i.prepare)}*${trend}${peak}`);
+  });
+  if (!plan.items.length) lines.push("لا مبيعات أصناف محفوظة قبل هذا اليوم.");
+  lines.push("", `الكمية = متوسط ${plan.weekday} وآخر 7 أيام و30 يوماً + هامش ${Math.round(plan.basis.buffer * 100)}٪. اكتب المحضَّر فعلاً والمتبقي آخر اليوم.`);
+
+  const messages: string[] = [];
+  let current = head.join("\n");
+  for (const line of lines) {
+    if (current.length + line.length + 1 > limit) {
+      messages.push(current);
+      current = `*تابع خطة تحضير ${plan.target}*`;
+    }
+    current += `\n${line}`;
+  }
+  messages.push(current);
+  return messages;
+}
