@@ -11,6 +11,7 @@ import { createPager } from "../pagination.js";
 import { refreshCashboxPanel } from "./cashbox.js";
 import { refreshFinanceHome } from "./finance-home.js";
 import { initBankPanel, loadBank } from "./bank.js";
+import { initIncomePanel, loadIncome } from "./income.js";
 
 const state = { tab: "summary", can: () => false, openMain: null, rows: [] };
 const pager = createPager("dc-table", { unit: "يوم" });
@@ -553,6 +554,7 @@ const LOADERS = {
     await refreshCashboxPanel();
   },
   bank: loadBank,
+  income: loadIncome,
 };
 
 /** فرع شاشة الشبكات وإقفال الشهر يتبع فرع المالية المختار. */
@@ -602,6 +604,7 @@ export function initFinancePanel({ can, openMain }) {
   el("cb-form").addEventListener("submit", spendCash);
   el("dc-start-form").addEventListener("submit", saveStartDate);
   initBankPanel({ can, branchId });
+  initIncomePanel({ can, branchId });
   el("dc-float-from").value = todayIso();
   el("dc-rebuild-from").value = `${todayIso().slice(0, 8)}01`;
   el("dc-rebuild-to").value = todayIso();

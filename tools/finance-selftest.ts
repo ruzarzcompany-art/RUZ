@@ -31,6 +31,7 @@ import {
   unsettledSales,
 } from "../server/finance.js";
 import { CARD_PAYMENT, cardAmountGap, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
+import { buildStatement } from "../server/incomeStatement.js";
 import {
   MODULE_DELETE_GRADE,
   MODULE_INDEX,
@@ -785,6 +786,54 @@ check("البطاقة: فاتورة فوديكس قبل الضريبة تُطا�
   assert.equal(cardAmountGap(100, 100.04) !== null, true);
   assert.equal(cardAmountGap(100, 110), null);
   return "5 مطابقة بالضريبة وواحدة بفرق حقيقي";
+});
+
+/* ── التقرير الشهري (قائمة الدخل) ─────────────────────────────── */
+
+check("تقرير الشهر: الربح = المبيعات بلا ضريبة − المشتريات − المصاريف − نصيب البنود الدورية", () => {
+  const st = buildStatement({
+    month: "2026-11",
+    days: 30,
+    sales: { gross: 115000, cash: 15000, card: 80000, delivery: 20000, discounts: 0, refunds: 0 },
+    invoices: [
+      { supplier: "مورد أ", net: 30000, vatExempt: false },
+      { supplier: "مورد أ", net: 5000, vatExempt: false },
+      { supplier: "مورد ب", net: 5000, vatExempt: true },
+    ],
+    expenses: [
+      { group: "salaries", name: "رواتب شهر 10", amount: 20000, source: "bank", date: "2026-11-02" },
+      { group: "government", name: "رخص عمل الموظفين", amount: 19400, source: "bank", date: "2026-11-05" },
+      { group: "government", name: "العامة للتأمينات", amount: 3000, source: "bank", date: "2026-11-05" },
+      { group: "cash_drawer", name: "فحم", amount: 1000, source: "cash", date: "2026-11-12" },
+    ],
+    commissions: 5000,
+    otherIncome: [{ name: "دعم حكومي", amount: 14000 }],
+    accruals: [
+      { name: "إيجار المحل", monthly: 9166.67, keywords: ["إيجار المحل"] },
+      { name: "رخص العمل", monthly: 6533.33, keywords: ["رخص عمل"] },
+    ],
+    unlinkedPayments: [{ name: "جهة بلا فاتورة", amount: 6162 }],
+    ownerDraws: 0,
+    cardOpen: { amount: 0, count: 0 },
+    bankBalance: 15000,
+    cashNet: 8000,
+  });
+  assert.equal(st.sales.net, 100000);
+  assert.equal(st.purchases.net, 40000);
+  assert.equal(st.totals.grossProfit, 60000);
+  // رخص العمل المدفوعة (19400) خرجت من المصاريف وحلّ محلها نصيب الشهر
+  assert.equal(st.totals.expenses, 29000);
+  assert.equal(st.totals.accruals, 15700);
+  assert.equal(st.totals.operating, 15300);
+  assert.equal(st.totals.net, 29300);
+  assert.equal(st.accruals.find((a) => a.name === "رخص العمل")?.paid, 19400);
+  assert.equal(st.kpis.foodCost, 40);
+  // مورد «بلا ضريبة» لا تُخصم له ضريبة مشتريات
+  assert.equal(st.vat.input, 5250);
+  assert.equal(st.vat.due, 9750);
+  assert.equal(st.flags.unlinkedTotal, 6162);
+  assert.equal(st.purchases.suppliers[0].share, 87.5);
+  return "مبيعات 100000، ربح تشغيل 15300، ضريبة مستحقة 9750";
 });
 
 /* ── التقرير ──────────────────────────────────────────────────── */

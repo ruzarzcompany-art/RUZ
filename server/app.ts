@@ -41,6 +41,7 @@ import { controlRouter } from "./routes/control.js";
 import { dayCloseRouter } from "./routes/dayClose.js";
 import { stockRouter } from "./routes/foodicsInventory.js";
 import { bankRouter } from "./routes/bank.js";
+import { incomeStatementRouter } from "./routes/incomeStatement.js";
 import { wasteRouter } from "./routes/waste.js";
 import { supplierReceiptsRouter } from "./routes/supplierReceipts.js";
 import { quietMiddleware } from "./quiet.js";
@@ -494,6 +495,7 @@ export function createApp() {
   app.use("/api", dayCloseRouter);
   app.use("/api", stockRouter);
   app.use("/api", bankRouter);
+  app.use("/api", incomeStatementRouter);
   app.use("/api", wasteRouter);
   app.use("/api", supplierReceiptsRouter);
 
