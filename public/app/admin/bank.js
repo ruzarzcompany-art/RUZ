@@ -459,9 +459,10 @@ function filteredPurchases(d) {
   );
   const map = new Map();
   for (const l of lines) {
-    const s = map.get(l.supplier) ?? { supplier: l.supplier, invoices: 0, invoiceCount: 0, paid: 0, payments: 0, unlinked: false };
+    const s = map.get(l.supplier) ?? { supplier: l.supplier, invoices: 0, net: 0, invoiceCount: 0, paid: 0, payments: 0, unlinked: false, vatExempt: exemptSet(d).has(l.supplier) };
     if (l.kind === "invoice") {
       s.invoices += l.amount;
+      s.net += l.net ?? l.amount;
       s.invoiceCount++;
     } else {
       s.paid += l.amount;
@@ -471,15 +472,22 @@ function filteredPurchases(d) {
     map.set(l.supplier, s);
   }
   const summary = [...map.values()]
-    .map((s) => ({ ...s, invoices: Math.round(s.invoices * 100) / 100, paid: Math.round(s.paid * 100) / 100, difference: Math.round((s.paid - s.invoices) * 100) / 100 }))
+    .map((s) => ({ ...s, invoices: Math.round(s.invoices * 100) / 100, net: Math.round(s.net * 100) / 100, paid: Math.round(s.paid * 100) / 100, difference: Math.round((s.paid - s.invoices) * 100) / 100 }))
     .sort((a, b) => Math.max(b.invoices, b.paid) - Math.max(a.invoices, a.paid));
   return { lines, summary, from, to };
 }
+
+/** الموردون المعلَّمون «بلا ضريبة» في هذه المطابقة. */
+const exemptSet = (d) => (d._exempt ??= new Set((d.purchases ?? []).filter((p) => p.vatExempt).map((p) => p.supplier)));
+
+/** فرق تقريب الضريبة (ريال أو 0.2٪ من الفواتير) لا يُعدّ خللاً. */
+const isRounding = (s) => Math.abs(s.difference) <= Math.max(1, s.invoices * 0.002);
 
 function purchaseResult(s) {
   // «بدون مطابقة» مثبّتة عمداً لا تُعدّ خللاً؛ غيرها يحتاج اختيار المورد في «تثبيت الجهات»
   if (!s.invoiceCount) return s.unlinked ? badge("بلا فاتورة — مثبّتة") : badge("دفعة بلا فاتورة — اختر المورد في «تثبيت الجهات»", "badge--warn");
   if (!s.payments) return badge("فاتورة لم تُدفع من البنك ولا البطاقة", "");
+  if (Math.abs(s.difference) >= 0.01 && isRounding(s)) return badge(`مطابق (فرق تقريب ${formatMoney(Math.abs(s.difference))})`, "badge--ok");
   return diffBadge(s.difference, s.invoices);
 }
 
@@ -489,19 +497,19 @@ function printPurchases(d) {
   const f = pur.filters;
   const totalInv = summary.reduce((a, s) => a + s.invoices, 0);
   const totalPaid = summary.reduce((a, s) => a + s.paid, 0);
-  const resultText = (s) => (!s.invoiceCount ? (s.unlinked ? "بلا فاتورة (مثبّتة)" : "دفعة بلا فاتورة") : !s.payments ? "لم تُدفع من البنك" : Math.abs(s.difference) < 0.01 ? "مطابق" : `${s.difference < 0 ? "ناقص" : "زائد"} ${money(Math.abs(s.difference))}`);
+  const resultText = (s) => (!s.invoiceCount ? (s.unlinked ? "بلا فاتورة (مثبّتة)" : "دفعة بلا فاتورة") : !s.payments ? "لم تُدفع من البنك ولا البطاقة" : isRounding(s) ? "مطابق" : `${s.difference < 0 ? "ناقص" : "زائد"} ${money(Math.abs(s.difference))}`);
   const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>مطابقة المشتريات</title>
 <style>@page{size:A4;margin:12mm}body{font-family:Tahoma,Arial,sans-serif;color:#111}h1{font-size:18px;margin:0 0 4px}h3{font-size:14px;margin:16px 0 6px}.meta{font-size:12px;color:#444}
 table{width:100%;border-collapse:collapse;font-size:11px}th,td{border:1px solid #999;padding:4px;text-align:right}th{background:#eee}tfoot td{font-weight:bold;background:#f6f6f6}</style></head>
 <body><h1>مطابقة المشتريات: فواتير الموردين ↔ التحويلات</h1>
 <div class="meta">الفترة ${esc(from)} إلى ${esc(to)}${f.supplier ? ` · المورد: ${esc(f.supplier)}` : " · كل الموردين"}${f.kind ? ` · ${f.kind === "invoice" ? "الفواتير فقط" : "التحويلات فقط"}` : ""}${f.min !== "" ? ` · من مبلغ ${esc(f.min)}` : ""}${f.max !== "" ? ` · إلى مبلغ ${esc(f.max)}` : ""}</div>
 <h3>الملخّص حسب المورد</h3>
-<table><thead><tr><th>المورد</th><th>الفواتير</th><th>العدد</th><th>المدفوع من البنك</th><th>العدد</th><th>النتيجة</th></tr></thead>
-<tbody>${summary.map((s) => `<tr><td>${esc(s.supplier)}</td><td>${esc(money(s.invoices))}</td><td>${s.invoiceCount}</td><td>${esc(money(s.paid))}</td><td>${s.payments}</td><td>${esc(resultText(s))}</td></tr>`).join("") || '<tr><td colspan="6">لا نتائج.</td></tr>'}</tbody>
-<tfoot><tr><td>الإجمالي</td><td>${esc(money(totalInv))}</td><td></td><td>${esc(money(totalPaid))}</td><td></td><td>${esc(money(totalPaid - totalInv))}</td></tr></tfoot></table>
+<table><thead><tr><th>المورد</th><th>الفواتير قبل الضريبة</th><th>الفواتير بالضريبة</th><th>العدد</th><th>المدفوع (بنك + بطاقة)</th><th>العدد</th><th>النتيجة</th></tr></thead>
+<tbody>${summary.map((s) => `<tr><td>${esc(s.supplier)}${s.vatExempt ? " (بلا ضريبة)" : ""}</td><td>${esc(money(s.net))}</td><td>${esc(money(s.invoices))}</td><td>${s.invoiceCount}</td><td>${esc(money(s.paid))}</td><td>${s.payments}</td><td>${esc(resultText(s))}</td></tr>`).join("") || '<tr><td colspan="7">لا نتائج.</td></tr>'}</tbody>
+<tfoot><tr><td>الإجمالي</td><td></td><td>${esc(money(totalInv))}</td><td></td><td>${esc(money(totalPaid))}</td><td></td><td>${esc(money(totalPaid - totalInv))}</td></tr></tfoot></table>
 <h3>التفصيل (${lines.length} سطر)</h3>
-<table><thead><tr><th>التاريخ</th><th>المورد</th><th>النوع</th><th>المبلغ</th><th>المرجع</th><th>المصدر</th></tr></thead>
-<tbody>${lines.map((l) => `<tr><td>${esc(l.date)}</td><td>${esc(l.supplier)}</td><td>${l.kind === "invoice" ? "فاتورة" : "تحويل"}</td><td>${esc(money(l.amount))}</td><td>${esc(l.reference)}</td><td>${esc(l.source)}</td></tr>`).join("") || '<tr><td colspan="6">لا نتائج.</td></tr>'}</tbody></table>
+<table><thead><tr><th>التاريخ</th><th>المورد</th><th>النوع</th><th>المبلغ</th><th>قبل الضريبة</th><th>المرجع</th><th>المصدر</th></tr></thead>
+<tbody>${lines.map((l) => `<tr><td>${esc(l.date)}</td><td>${esc(l.supplier)}</td><td>${l.kind === "invoice" ? "فاتورة" : "دفعة"}</td><td>${esc(money(l.amount))}</td><td>${l.kind === "invoice" && l.net !== undefined && l.net !== l.amount ? esc(money(l.net)) : "—"}</td><td>${esc(l.reference)}</td><td>${esc(l.source)}</td></tr>`).join("") || '<tr><td colspan="7">لا نتائج.</td></tr>'}</tbody></table>
 <script>window.onload=()=>window.print()</script></body></html>`;
   const w = window.open("", "_blank");
   if (!w) return setAlert(alertBox(), "اسمح بالنوافذ المنبثقة للطباعة.", "warn");
@@ -562,29 +570,31 @@ function purchasesCard(d) {
       h(
         "div",
         { className: "fin-tiles" },
-        tile("الفواتير", money(totalInv), "", `${lines.filter((l) => l.kind === "invoice").length} فاتورة`),
+        tile("الفواتير (بالضريبة)", money(totalInv), "", `${lines.filter((l) => l.kind === "invoice").length} فاتورة`),
         tile("المدفوع (بنك + بطاقة)", money(totalPaid), "", `${lines.filter((l) => l.kind === "payment").length} دفعة`),
         tile("الفرق", money(Math.abs(totalPaid - totalInv)), totalPaid - totalInv < -0.01 ? "warn" : "good", totalPaid - totalInv < -0.01 ? "فواتير لم تُدفع بعد من البنك أو البطاقة" : totalPaid - totalInv > 0.01 ? "مدفوع أكثر من الفواتير المسجّلة" : "مطابق"),
         tile("الموردون", String(summary.length)),
       ),
       table(
-        ["المورد", "الفواتير (العدد)", "المدفوع من البنك والبطاقة (العدد)", "النتيجة"],
+        ["المورد", "الفواتير قبل الضريبة", "الفواتير بالضريبة (العدد)", "المدفوع من البنك والبطاقة (العدد)", "النتيجة", "بلا ضريبة"],
         summary.map((s) =>
           h(
             "tr",
             {},
             h("td", {}, h("button", { type: "button", className: "btn btn--ghost btn--xs", title: "عرض هذا المورد فقط", onClick: () => ((f.supplier = f.supplier === s.supplier ? "" : s.supplier), (pur.page = 1), rebuild()) }, s.supplier)),
+            h("td", {}, s.invoiceCount ? money(s.net) : "—"),
             h("td", {}, s.invoiceCount ? `${money(s.invoices)} (${s.invoiceCount})` : "—"),
             h("td", {}, s.payments ? `${money(s.paid)} (${s.payments})` : "—"),
             h("td", {}, purchaseResult(s)),
+            h("td", {}, s.invoiceCount ? vatToggle(s) : ""),
           ),
         ),
       ),
       h("h3", { className: "card__title card__title--xs" }, `تفصيل الفواتير والتحويلات (${lines.length} سطر)`),
       table(
-        ["التاريخ", "المورد", "النوع", "المبلغ", "المرجع", "المصدر"],
+        ["التاريخ", "المورد", "النوع", "المبلغ", "قبل الضريبة", "المرجع", "المصدر"],
         lines.slice(start, start + pur.size).map((l) =>
-          h("tr", {}, h("td", {}, l.date || "—"), h("td", {}, l.supplier), h("td", {}, badge(l.kind === "invoice" ? "فاتورة" : "تحويل", l.kind === "invoice" ? "" : "badge--ok")), h("td", {}, money(l.amount)), h("td", {}, l.reference || "—"), h("td", {}, l.source)),
+          h("tr", {}, h("td", {}, l.date || "—"), h("td", {}, l.supplier), h("td", {}, badge(l.kind === "invoice" ? "فاتورة" : "دفعة", l.kind === "invoice" ? "" : "badge--ok")), h("td", {}, money(l.amount)), h("td", {}, l.kind === "invoice" && l.net !== undefined && l.net !== l.amount ? money(l.net) : "—"), h("td", {}, l.reference || "—"), h("td", {}, l.source)),
         ),
       ),
       lines.length
@@ -600,6 +610,22 @@ function purchasesCard(d) {
   }
   function rebuild() {
     card.replaceWith(purchasesCard(d));
+  }
+  /** مورد فواتيره بلا ضريبة: لا يُزاد على فواتيره 15٪. يُحفظ فوراً ثم تُعاد المطابقة. */
+  function vatToggle(s) {
+    const box = h("input", { type: "checkbox", disabled: !state.can("settlements.manage"), title: "علّمه إن كانت فواتير هذا المورد بلا ضريبة قيمة مضافة" });
+    box.checked = s.vatExempt;
+    box.addEventListener("change", async () => {
+      box.disabled = true;
+      const res = await api("/bank/vat-exempt", { method: "PUT", body: { branchId: state.branchId(), supplier: s.supplier, exempt: box.checked } });
+      setAlert(alertBox(), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
+      if (res.ok) await loadBank();
+      else {
+        box.checked = !box.checked;
+        box.disabled = false;
+      }
+    });
+    return box;
   }
 
   card.append(
@@ -618,7 +644,7 @@ function purchasesCard(d) {
       h("button", { type: "button", className: "btn btn--ghost btn--xs", onClick: () => printPurchases(d) }, "طباعة"),
     ),
     body,
-    h("p", { className: "hint" }, "الفواتير من مشتريات فوديكس (بتاريخ الفاتورة) واستلام البضاعة غير النقدي، والدفعات من كشف البنك ومن كشف البطاقة الائتمانية (للتاجر المثبّت مورده). الفلاتر تعمل داخل الفترة المحمّلة أعلى الصفحة («من / إلى» ثم «عرض»). اختر اسم المورد في «تثبيت الجهات» من قائمة أسماء الفواتير حتى تلتقي الدفعة بفاتورتها، أو «بدون مطابقة» إن لم تكن لها فاتورة."),
+    h("p", { className: "hint" }, "الفواتير من مشتريات فوديكس (بتاريخ الفاتورة) واستلام البضاعة غير النقدي، والدفعات من كشف البنك ومن كشف البطاقة الائتمانية (للتاجر المثبّت مورده). فواتير فوديكس مسجّلة قبل الضريبة، فتُقارن هنا بعد إضافة 15٪؛ المورد الذي فواتيره بلا ضريبة علّمه في عمود «بلا ضريبة». فرق التقريب (ريال أو 0.2٪) يُعدّ مطابقاً. الفلاتر تعمل داخل الفترة المحمّلة أعلى الصفحة («من / إلى» ثم «عرض»). اختر اسم المورد في «تثبيت الجهات» من قائمة أسماء الفواتير حتى تلتقي الدفعة بفاتورتها، أو «بدون مطابقة» إن لم تكن لها فاتورة."),
   );
   draw();
   return card;

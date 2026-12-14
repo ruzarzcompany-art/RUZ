@@ -2581,6 +2581,8 @@ export const financeSettings = pgTable("finance_settings", {
   startDate: date("start_date"),
   /** المسؤول عن البطاقة الائتمانية (العهدة عليه) — يظهر في كشف العهدة */
   cardCustodian: text("card_custodian").notNull().default(""),
+  /** موردون فواتيرهم بلا ضريبة قيمة مضافة (مصفوفة JSON بأسمائهم) — غيرهم تُحسب فواتير فوديكس + 15٪ */
+  vatExemptSuppliers: text("vat_exempt_suppliers").notNull().default("[]"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

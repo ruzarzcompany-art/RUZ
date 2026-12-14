@@ -7,6 +7,7 @@
  *   PUT    /api/bank/transactions/:id/direction  توجيه حركة واحدة (يغلب قاعدة جهتها)
  *   DELETE /api/bank/transactions  حذف حركات فترة (لإعادة الرفع)
  *   PUT    /api/bank/card-custodian  المسؤول عن البطاقة الائتمانية (العهدة عليه)
+ *   PUT    /api/bank/vat-exempt    تعليم مورد «بلا ضريبة» (فواتيره لا يُزاد عليها 15٪ في مطابقة المشتريات)
  *
  * account = main (الحساب الأساسي) أو card (كشف البطاقة الائتمانية): كشفان منفصلان،
  * ولا تُقبل حركات أحدهما في الآخر.
@@ -17,7 +18,7 @@ import { requireAuth, type AuthedRequest } from "../auth.js";
 import { clientIp, recordAudit } from "../audit.js";
 import { PERMISSIONS, requirePermission } from "../rbac.js";
 import { asDateOnly, asId, asNumber, asString } from "../validate.js";
-import { asBankAccount, BANK_CATEGORIES, deleteTransactions, importBankRows, reconcile, saveRules, setCardCustodian, setTransactionDirection, type BankRowInput } from "../bank.js";
+import { asBankAccount, BANK_CATEGORIES, deleteTransactions, importBankRows, reconcile, saveRules, setCardCustodian, setTransactionDirection, setVatExempt, type BankRowInput } from "../bank.js";
 import { businessDateNow } from "../dayClose.js";
 import { loadBranch } from "./surveillance.js";
 import { syncBankTransfersSince } from "./finance.js";
@@ -215,4 +216,25 @@ bankRouter.put("/bank/card-custodian", ...canManage, async (req: AuthedRequest, 
     ipAddress: clientIp(req),
   });
   res.json({ ok: true, message: name ? `سُجّلت البطاقة عهدةً على ${name}.` : "أُزيل اسم المسؤول عن البطاقة." });
+});
+
+bankRouter.put("/bank/vat-exempt", ...canManage, async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const branch = await branchOf(req, body.branchId);
+  const supplier = (asString(body.supplier, 200) ?? "").trim();
+  if (!branch || !supplier) {
+    res.status(400).json({ ok: false, error: "اختر الفرع والمورد" });
+    return;
+  }
+  const exempt = body.exempt === true;
+  await setVatExempt(branch.id, supplier, exempt);
+  await recordAudit({
+    actorEmployeeId: req.employee!.id,
+    action: "bank.vat_exempt",
+    entityType: "branch",
+    entityId: branch.id,
+    after: { supplier, exempt },
+    ipAddress: clientIp(req),
+  });
+  res.json({ ok: true, message: exempt ? `${supplier}: فواتيره تُحسب بلا ضريبة.` : `${supplier}: فواتيره تُحسب + 15٪ ضريبة.` });
 });

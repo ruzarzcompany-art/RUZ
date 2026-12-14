@@ -392,27 +392,35 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
     .select({ party: purchaseReceipts.supplier, total: purchaseReceipts.invoiceTotal, paid: purchaseReceipts.paidAmount, method: purchaseReceipts.paymentMethod, date: purchaseReceipts.businessDate, reference: purchaseReceipts.invoiceNumber })
     .from(purchaseReceipts)
     .where(and(eq(purchaseReceipts.branchId, branchId), ne(purchaseReceipts.paymentMethod, "cash"), gte(purchaseReceipts.businessDate, from), lte(purchaseReceipts.businessDate, to)));
-  const suppliers = new Map<string, { supplier: string; invoices: number; invoiceCount: number; paid: number; payments: number; unlinked: boolean; sources: Set<string> }>();
+  // فواتير فوديكس تُسجَّل قبل الضريبة والمدفوع يخرج شاملاً لها: تُقارن الفاتورة + 15٪ إلا لمورد «بلا ضريبة»
+  const exempt = await vatExemptSuppliers(branchId);
+  const grossOf = (supplier: string, net: number) => (exempt.has(norm(supplier)) ? round2(net) : round2(net * (1 + VAT_RATE)));
+  const suppliers = new Map<string, { supplier: string; invoices: number; net: number; invoiceCount: number; paid: number; payments: number; unlinked: boolean; vatExempt: boolean; sources: Set<string> }>();
   const sup = (name: string) => {
     const key = norm(name);
-    const s = suppliers.get(key) ?? { supplier: name, invoices: 0, invoiceCount: 0, paid: 0, payments: 0, unlinked: false, sources: new Set<string>() };
+    const s = suppliers.get(key) ?? { supplier: name, invoices: 0, net: 0, invoiceCount: 0, paid: 0, payments: 0, unlinked: false, vatExempt: exempt.has(key), sources: new Set<string>() };
     suppliers.set(key, s);
     return s;
   };
   // سطور التفصيل: كل فاتورة وكل تحويل بتاريخه ومبلغه — للفلترة والطباعة في الشاشة
-  const purchaseLines: Array<{ supplier: string; kind: "invoice" | "payment"; date: string; reference: string; amount: number; source: string; unlinked?: boolean }> = [];
+  /** amount: مبلغ الفاتورة شاملاً الضريبة (ما يُنتظر دفعه) · net: كما هو في فوديكس قبل الضريبة */
+  const purchaseLines: Array<{ supplier: string; kind: "invoice" | "payment"; date: string; reference: string; amount: number; net?: number; source: string; unlinked?: boolean }> = [];
   for (const d of stockDocs) {
     if (!d.party) continue;
     const s = sup(d.party);
-    s.invoices = round2(s.invoices + d.total);
+    const gross = grossOf(s.supplier, d.total);
+    s.invoices = round2(s.invoices + gross);
+    s.net = round2(s.net + d.total);
     s.invoiceCount++;
     s.sources.add("مشتريات فوديكس");
-    purchaseLines.push({ supplier: s.supplier, kind: "invoice", date: d.date ?? "", reference: [d.reference, d.invoiceNumber ? `فاتورة ${d.invoiceNumber}` : ""].filter(Boolean).join(" · "), amount: round2(d.total), source: "مشتريات فوديكس" });
+    purchaseLines.push({ supplier: s.supplier, kind: "invoice", date: d.date ?? "", reference: [d.reference, d.invoiceNumber ? `فاتورة ${d.invoiceNumber}` : ""].filter(Boolean).join(" · "), amount: gross, net: round2(d.total), source: "مشتريات فوديكس" });
   }
   for (const r of receipts) {
     if (!r.party) continue;
     const s = sup(r.party);
+    // إجمالي الفاتورة المصوَّرة هو المكتوب عليها (شامل الضريبة) فلا يُزاد
     s.invoices = round2(s.invoices + r.total);
+    s.net = round2(s.net + r.total);
     s.invoiceCount++;
     s.sources.add("استلام البضاعة");
     purchaseLines.push({ supplier: s.supplier, kind: "invoice", date: r.date ?? "", reference: r.reference ?? "", amount: round2(r.total), source: "استلام البضاعة" });
@@ -517,6 +525,7 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
       difference: round2(custodyFunded - unpaidTotal),
     },
     card,
+    vatRate: VAT_RATE,
     directionNames,
     sales: sales.sort((a, b) => b.expected + b.received - (a.expected + a.received)),
     purchases,
@@ -587,6 +596,30 @@ export async function deleteTransactions(branchId: number, from: string, to: str
 
 
 /* ══ حساب البطاقة الائتمانية (عهدة) ═══════════════════════════════════ */
+
+/** الموردون المعلَّمون «بلا ضريبة» (أسماء موحّدة بـ norm). */
+export async function vatExemptSuppliers(branchId: number): Promise<Set<string>> {
+  const db = getDb();
+  const [row] = await db.select({ list: financeSettings.vatExemptSuppliers }).from(financeSettings).where(eq(financeSettings.branchId, branchId));
+  try {
+    const list = JSON.parse(row?.list ?? "[]");
+    return new Set(Array.isArray(list) ? list.filter((x): x is string => typeof x === "string").map(norm) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export async function setVatExempt(branchId: number, supplier: string, isExempt: boolean) {
+  const db = getDb();
+  const set = await vatExemptSuppliers(branchId);
+  if (isExempt) set.add(norm(supplier));
+  else set.delete(norm(supplier));
+  const list = JSON.stringify([...set].sort());
+  await db
+    .insert(financeSettings)
+    .values({ branchId, vatExemptSuppliers: list })
+    .onConflictDoUpdate({ target: financeSettings.branchId, set: { vatExemptSuppliers: list, updatedAt: new Date() } });
+}
 
 export async function cardCustodian(branchId: number): Promise<string> {
   const db = getDb();
