@@ -2585,6 +2585,8 @@ export const financeSettings = pgTable("finance_settings", {
   vatExemptSuppliers: text("vat_exempt_suppliers").notNull().default("[]"),
   /** بنود التقرير الشهري الدورية (إيجار، رخص عمل…): مصفوفة JSON {name, monthly, keywords} */
   reportAccruals: text("report_accruals").notNull().default("[]"),
+  /** مكوّنات خطة التحضير: مصفوفة JSON {name, match, factor} — كم يستهلك الصنف المباع من المكوّن (ربع دجاج = 0.25 حبة) */
+  prepComponents: text("prep_components").notNull().default("[]"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

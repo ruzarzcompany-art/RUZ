@@ -59,8 +59,16 @@ export const REPORT_CSS = `
 .mr-notes{list-style:none;margin:0;padding:0}
 .mr-notes li{padding:7px 12px;margin-bottom:6px;border-radius:8px;background:var(--soft);border-inline-start:4px solid var(--mute)}
 .mr-notes li.n-good{border-inline-start-color:var(--good)}.mr-notes li.n-bad{border-inline-start-color:var(--bad)}.mr-notes li.n-warn{border-inline-start-color:var(--warn)}
+.mr-advice{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.mr-adv{border:1px solid var(--line);border-top:4px solid var(--mute);border-radius:10px;padding:10px 12px;background:#fff}
+.mr-adv.n-good{border-top-color:var(--good)}.mr-adv.n-bad{border-top-color:var(--bad)}.mr-adv.n-warn{border-top-color:var(--warn)}.mr-adv.n-info{border-top-color:var(--saffron)}
+.mr-adv h3{margin:0 0 4px;font-size:13.5px}.mr-adv p{margin:0;font-size:13px}
+.mr-big{display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 4px}
+.mr-big div{flex:1;min-width:150px;border:2px solid var(--ink);border-radius:10px;padding:8px 12px;background:#fff}
+.mr-big span{display:block;font-size:12.5px;color:var(--mute)}.mr-big strong{font-size:28px;font-variant-numeric:tabular-nums}.mr-big em{display:block;font-style:normal;font-size:11px;color:var(--mute)}
+.mr td.do{font-weight:800;font-size:16px;background:var(--soft);text-align:center}.mr td.blank{min-width:64px;border-inline-start:1px solid var(--line)}
 .mr-foot{margin-top:18px;padding-top:10px;border-top:1px solid var(--line);font-size:11.5px;color:var(--mute)}
-@media print{.mr{border-radius:0}.mr-head,.mr tr.res td,.mr-bar i,.mr-legend b,.mr-verdict,.mr-notes li,.mr tr.tot td,.mr-sup .track,.mr-sup .track i{-webkit-print-color-adjust:exact;print-color-adjust:exact}.mr h2{break-after:avoid;margin-top:14px}.mr tr,.mr-notes li,.mr-sup,.mr-verdict,.mr-kpis{break-inside:avoid}.mr{font-size:11.5px}.mr-head{padding:14px 18px}.mr-head h1{font-size:19px}.mr-body{padding:14px 18px}.mr-kpis{grid-template-columns:repeat(5,1fr);gap:6px;margin:10px 0 2px}.mr-kpi strong{font-size:16px}.mr-verdict .big{font-size:26px}.mr th,.mr td{padding:3.5px 6px}.mr-notes li{padding:5px 10px;margin-bottom:4px}}
+@media print{.mr{border-radius:0}.mr-adv,.mr-big div,.mr td.do,.mr-head,.mr tr.res td,.mr-bar i,.mr-legend b,.mr-verdict,.mr-notes li,.mr tr.tot td,.mr-sup .track,.mr-sup .track i{-webkit-print-color-adjust:exact;print-color-adjust:exact}.mr h2{break-after:avoid;margin-top:14px}.mr tr,.mr-notes li,.mr-sup,.mr-verdict,.mr-kpis,.mr-adv{break-inside:avoid}.mr-adv p{font-size:11.5px}.mr{font-size:11.5px}.mr-head{padding:14px 18px}.mr-head h1{font-size:19px}.mr-body{padding:14px 18px}.mr-kpis{grid-template-columns:repeat(5,1fr);gap:6px;margin:10px 0 2px}.mr-kpi strong{font-size:16px}.mr-verdict .big{font-size:26px}.mr th,.mr td{padding:3.5px 6px}.mr-notes li{padding:5px 10px;margin-bottom:4px}}
 `;
 
 function delta(cur, prev, costLike) {
@@ -102,7 +110,7 @@ export function reportHtml(d) {
   const groupRows = c.groups
     .map((g) => row(g.label, g.total, p ? groupTotal(p, g.key) : null, { sign: "−" }))
     .join("");
-  const accrualRows = c.accruals.map((a) => row(`${a.name} (نصيب الشهر)`, a.monthly, p ? (p.accruals.find((x) => x.name === a.name)?.monthly ?? 0) : null, { sign: "−" })).join("");
+  const accrualRows = c.accruals.map((a) => row(`${a.name} (${c.partial ? `نصيب ${c.days} يوماً` : "نصيب الشهر"})`, a.monthly, p ? (p.accruals.find((x) => x.name === a.name)?.monthly ?? 0) : null, { sign: "−" })).join("");
 
   const details = c.groups
     .filter((g) => g.lines.length && g.key !== "commissions")
@@ -127,6 +135,7 @@ export function reportHtml(d) {
     ...f.unlinkedPayments.map((u) => `<tr><td>دفعة بنكية بلا فاتورة: ${esc(u.name)}</td><td class="num">${n2(u.amount)}</td></tr>`),
     f.cardOpen.count ? `<tr><td>عمليات بطاقة بلا فاتورة ولا توجيه (${f.cardOpen.count})</td><td class="num">${n2(f.cardOpen.amount)}</td></tr>` : "",
     f.ownerDraws ? `<tr><td>سحوبات المالك من البنك (ليست مصروفاً)</td><td class="num">${n2(f.ownerDraws)}</td></tr>` : "",
+    f.advancesTotal ? `<tr><td>سلف موظفين من الدرج (${(f.advances ?? []).length}) — تُخصم من الرواتب</td><td class="num">${n2(f.advancesTotal)}</td></tr>` : "",
   ].join("");
 
   return `<article class="mr">
@@ -159,6 +168,7 @@ ${t.otherIncome ? row("الصافي بعد الإيرادات الأخرى", t.n
 </div>
 <h2>قراءة الشهر</h2>
 <ul class="mr-notes">${c.notes.map((x) => `<li class="n-${x.tone}">${esc(x.text)}</li>`).join("")}</ul>
+${(c.advice ?? []).length ? `<h2>نصائح الشهر <small>محسوبة من مبيعاتك بالساعة واليوم ومن مصاريفك</small></h2><div class="mr-advice">${c.advice.map((x) => `<div class="mr-adv n-${x.tone}"><h3>${esc(x.title)}</h3><p>${esc(x.text)}</p></div>`).join("")}</div>` : ""}
 <div class="mr-cols">
 <div><h2>الضريبة والسيولة</h2><table><tbody>
 <tr><td>ضريبة المبيعات</td><td class="num">${n2(c.vat.output)}</td></tr>

@@ -217,12 +217,14 @@ function parseItems(order: Json): Item[] {
   const list = Array.isArray(order.products) ? order.products : [];
   return list.map((p: Json) => {
     const status = num(p.status);
+    // حالة صنف الفاتورة في فوديكس: 3 = مغلق (مباع عادي) و5 = ملغى. كانت 3 تُعدّ إلغاءً
+    // فيظهر كل صنف مباع «ملغى» ويسقط من «أكثر الأصناف مبيعاً» ويُنشئ حدث إلغاء وهمياً.
     const voided = Boolean(pick(p, "void_reason", "void_reason_id", "voided_at")) || p.is_void === true;
     return {
       name: String(pick(p, "product.name_localized", "product.name", "name") ?? ""),
       sku: String(pick(p, "product.sku", "sku") ?? ""),
       quantity: num(pick(p, "quantity")),
-      voided: voided || status === 3,
+      voided: voided || status === 5,
       amount: round2(num(pick(p, "total_price", "unit_price"))),
       kitchenDoneAt: when(pick(p, "kitchen_done_at", "kitchen_prepared_at", "prepared_at", "kitchen_served_at")),
     };
