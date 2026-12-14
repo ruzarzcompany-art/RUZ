@@ -1043,6 +1043,7 @@
         <button class="tab" type="button" data-fin="settle">الشبكات والتطبيقات</button>
         <button class="tab" type="button" data-fin="month">إقفال الشهر</button>
         <button class="tab" type="button" data-fin="bank">البنك والمطابقة</button>
+        <button class="tab" type="button" data-fin="income">تقرير الشهر</button>
       </div>
       <p id="cashbox-alert" class="alert" role="status" hidden></p>
 
@@ -1544,6 +1545,33 @@
           </p>
         </section>
         <div id="bank-body"></div>
+      </div>
+
+      <div data-fin-tab="income" hidden>
+        <section class="card">
+          <div class="card__head">
+            <h2 class="card__title card__title--sm">تقرير الشهر — الربح والخسارة</h2>
+            <div class="row row--wrap">
+              <label class="field field--sm"><span class="field__label">الشهر</span><input id="inc-month" type="month" /></label>
+              <button id="inc-load" class="btn btn--ghost btn--xs" type="button">عرض</button>
+              <button id="inc-print" class="btn btn--primary btn--sm" type="button">طباعة / حفظ PDF</button>
+            </div>
+          </div>
+          <p id="inc-alert" class="alert" role="status" hidden></p>
+          <div id="inc-body"></div>
+        </section>
+        <section class="card" data-inc-manage hidden>
+          <h3 class="card__title card__title--sm">البنود الدورية</h3>
+          <p class="hint">
+            ما يُدفع دفعة واحدة ويخص عدة أشهر (إيجار سنوي، رخص عمل، إقامات، تأمين): اكتب نصيب الشهر منه فيُحسب على كل شهر،
+            واكتب كلمات تدلّ على دفعته في البنك أو الدرج (مثل «رخص عمل») حتى لا يُحسب المبلغ المدفوع مرة ثانية.
+          </p>
+          <div class="table-wrap"><table class="table"><thead><tr><th>البند</th><th>نصيب الشهر (ريال)</th><th>كلمات الدفعة</th><th></th></tr></thead><tbody id="inc-accruals"></tbody></table></div>
+          <div class="row row--wrap">
+            <button id="inc-accrual-add" class="btn btn--ghost btn--xs" type="button">إضافة بند</button>
+            <button id="inc-accrual-save" class="btn btn--primary btn--sm" type="button">حفظ البنود</button>
+          </div>
+        </section>
       </div>
 
       <div data-fin-tab="month" hidden>

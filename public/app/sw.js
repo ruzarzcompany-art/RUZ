@@ -42,6 +42,7 @@ const SHELL = [
   "/app/admin/settings.js",
   "/app/admin/finance-close.js",
   "/app/admin/bank.js",
+  "/app/admin/income.js",
   "/app/admin/inventory-stock.js",
   "/app/admin/waste.js",
   "/app/admin/table-tools.js",

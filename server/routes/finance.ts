@@ -139,7 +139,7 @@ const FOODICS_LABEL = "شبكة فودكس (Foodics)";
  * `cash_expenses` مصدراً ثانياً لما سُجّل قبل النقل فقط — فلا تضيع فاتورة
  * قديمة ولا تُخصم فاتورة مرتين، لأن المصدرين لا يشتركان في صفٍّ واحد.
  */
-async function closingExpenseLines(
+export async function closingExpenseLines(
   branchId: number,
   from: string,
   to: string,
@@ -1370,7 +1370,7 @@ export interface MonthlySummary {
  * ملخّص شهر كامل لفرع: يُستدعى من شاشة الرصيد الشهري ومن تجهيز الإقفال معاً
  * فلا يختلف رقم الشاشة عن رقم الإشعار.
  */
-async function monthlySummaryFor(
+export async function monthlySummaryFor(
   branchId: number,
   year: number,
   month: number,

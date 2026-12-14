@@ -2583,6 +2583,8 @@ export const financeSettings = pgTable("finance_settings", {
   cardCustodian: text("card_custodian").notNull().default(""),
   /** موردون فواتيرهم بلا ضريبة قيمة مضافة (مصفوفة JSON بأسمائهم) — غيرهم تُحسب فواتير فوديكس + 15٪ */
   vatExemptSuppliers: text("vat_exempt_suppliers").notNull().default("[]"),
+  /** بنود التقرير الشهري الدورية (إيجار، رخص عمل…): مصفوفة JSON {name, monthly, keywords} */
+  reportAccruals: text("report_accruals").notNull().default("[]"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
