@@ -30,6 +30,7 @@ import {
   settlementFigures,
   unsettledSales,
 } from "../server/finance.js";
+import { CARD_PAYMENT, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
 import {
   MODULE_DELETE_GRADE,
   MODULE_INDEX,
@@ -693,6 +694,74 @@ check("مجاميع تقرير نهاية الشهر: الشبكات والتط�
   assert.equal(networkRow.commissionRate, 2);
   assert.equal(appRow.commissionRate, 15);
   return "أساس 15000، متوقع 950، فعلي 950، مرحّل 3800";
+});
+
+/* ── حساب البطاقة الائتمانية (عهدة) ───────────────────────────── */
+
+check("البطاقة: كل عملية تُطابق فاتورة موردها بالمبلغ وأقرب تاريخ", () => {
+  const supplierKey = norm("مؤسسة فروج الجزيرة للدواجن");
+  const invoices = [
+    { supplier: "مؤسسة فروج الجزيرة للدواجن", date: "2026-12-08", amount: 657.99, reference: "A", source: "مشتريات فوديكس" },
+    { supplier: "مؤسسة فروج الجزيرة للدواجن", date: "2026-12-01", amount: 253, reference: "B", source: "مشتريات فوديكس" },
+    { supplier: "مؤسسة فروج الجزيرة للدواجن", date: "2026-12-02", amount: 253, reference: "C", source: "مشتريات فوديكس" },
+    { supplier: "شركة المراعي", date: "2026-12-08", amount: 657.99, reference: "D", source: "مشتريات فوديكس" },
+    { supplier: "مؤسسة فروج الجزيرة للدواجن", date: "2026-12-05", amount: 1000, reference: "E", source: "مشتريات فوديكس" },
+    { supplier: "مؤسسة فروج الجزيرة للدواجن", date: "2026-12-05", amount: 194.97, reference: "F", source: "مشتريات فوديكس" },
+  ];
+  const charges = [
+    { id: 1, date: "2026-12-08", postDate: "2026-12-10", supplierKey, amount: 657.99 },
+    { id: 2, date: "2026-12-01", postDate: "2026-12-03", supplierKey, amount: 253 },
+    { id: 3, date: "2026-12-05", postDate: "2026-12-08", supplierKey, amount: 1194.97 },
+    { id: 4, date: "2026-11-10", postDate: "2026-11-12", supplierKey, amount: 253 },
+  ];
+  const { result, used } = matchCardCharges(charges, invoices);
+  assert.equal(result.get(1)?.[0].reference, "A");
+  // فاتورتان بالمبلغ نفسه: تؤخذ الأقرب تاريخاً ولا تُستعمل الفاتورة مرتين
+  assert.equal(result.get(2)?.[0].reference, "B");
+  // عملية واحدة سدّدت فاتورتين
+  assert.deepEqual(result.get(3)?.map((i) => i.reference).sort(), ["E", "F"]);
+  // خارج نافذة التاريخ: تبقى بلا فاتورة
+  assert.equal(result.has(4), false);
+  // فاتورة مورد آخر بالمبلغ نفسه لا تُمسّ
+  assert.equal(used.has(3), false);
+  assert.equal(used.has(2), false);
+  return "3 مطابقة (إحداها بفاتورتين) وواحدة بلا فاتورة";
+});
+
+check("البطاقة: اقتراح المورد بتطابق المبالغ، وسدادها ↔ تحويل الحساب الأساسي", () => {
+  const invoices = [
+    { supplier: "شركة المراعي", date: "2026-12-08", amount: 198.77, reference: "", source: "" },
+    { supplier: "شركة المراعي", date: "2026-11-30", amount: 464.74, reference: "", source: "" },
+    { supplier: "نستو NESTO", date: "2026-12-05", amount: 2099.4, reference: "", source: "" },
+  ];
+  const almarai = [
+    { date: "2026-12-08", postDate: "2026-12-10", amount: 198.77 },
+    { date: "2026-11-30", postDate: "2026-12-02", amount: 464.74 },
+  ];
+  assert.equal(suggestCardSupplier(almarai, invoices), "شركة المراعي");
+  assert.equal(suggestCardSupplier([{ date: "2026-12-05", postDate: "2026-12-07", amount: 50 }], invoices), "");
+  assert.equal(suggestCardRule("UNIQUE FUEL RIY").category, "operating_expenses");
+  assert.equal(parseCardDescription("PAYMENT RECEIVED - THANK YOU").counterparty, CARD_PAYMENT);
+
+  const payments = [
+    { id: 1, date: "2026-12-05", amount: 3000 },
+    { id: 2, date: "2026-12-05", amount: 2000 },
+    { id: 3, date: "2026-12-06", amount: 2000 },
+    { id: 4, date: "2026-12-08", amount: 200 },
+  ];
+  const transfers = [
+    { id: 11, date: "2026-12-05", amount: 2000 },
+    { id: 12, date: "2026-12-04", amount: 3000 },
+    { id: 13, date: "2026-12-06", amount: 2000 },
+    { id: 14, date: "2026-12-07", amount: 5000 },
+  ];
+  const m = matchCardFunding(payments, transfers);
+  assert.equal(m.byPayment.get(0), 1);
+  assert.equal(m.byPayment.get(1), 0);
+  assert.equal(m.byPayment.get(2), 2);
+  assert.equal(m.byPayment.has(3), false);
+  assert.equal(m.usedTransfers.has(3), false);
+  return "اقتراح المراعي، 3 سدادات مطابقة، وسداد وتحويل بلا مقابل";
 });
 
 /* ── التقرير ──────────────────────────────────────────────────── */

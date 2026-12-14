@@ -132,14 +132,89 @@ function rowsFromSheet(matrix) {
   return out;
 }
 
-async function readBankFile(file) {
+/* كشف البطاقة الائتمانية: تاريخ العملية، المبلغ، الوصف، المبلغ (DR/CR)، تاريخ القيد، الحالة */
+
+const cellText = (c) => String(c ?? "").trim().toLowerCase();
+
+/** موضع أعمدة كشف البطاقة، أو null إن لم تكن الورقة كشف بطاقة. */
+function cardHeader(matrix) {
+  for (let i = 0; i < Math.min(matrix.length, 40); i++) {
+    const cells = (matrix[i] ?? []).map(cellText);
+    const post = cells.findIndex((c) => c === "process date" || c === "posting date" || c === "تاريخ القيد");
+    const date = cells.findIndex((c) => c === "transaction date" || c === "تاريخ العملية");
+    if (post < 0 || date < 0) continue;
+    const amounts = cells.map((c, k) => (c === "amount" || c === "المبلغ" ? k : -1)).filter((k) => k >= 0);
+    if (!amounts.length) continue;
+    return {
+      row: i,
+      date,
+      post,
+      amounts,
+      desc: cells.findIndex((c) => c === "description" || c === "الوصف"),
+      status: cells.findIndex((c) => c === "status" || c === "الحالة"),
+    };
+  }
+  return null;
+}
+
+/**
+ * عمليات كشف البطاقة: DR شراء (مدين)، CR سداد وارد أو مرتجع (دائن).
+ * الكشف يعرض تاريخين؛ الأسبق هو يوم الشراء والأحدث يوم القيد. «غير مفوتر» تُترك حتى تُقيَّد.
+ */
+export function cardRowsFromSheet(matrix, col) {
+  const out = [];
+  let pending = 0;
+  for (const r of matrix.slice(col.row + 1)) {
+    const a = toIsoDate(r?.[col.date]);
+    const b = toIsoDate(r?.[col.post]);
+    if (!a && !b) continue;
+    // عمود المبلغ الذي يحمل DR/CR هو المعتمد؛ وإلا فأول عمود مبلغ (مدين)
+    const marked = col.amounts.map((k) => String(r[k] ?? "")).find((v) => /\b(DR|CR)\b/i.test(v));
+    const raw = marked ?? String(r[col.amounts[0]] ?? "");
+    const amount = Math.abs(num(raw));
+    if (!amount) continue;
+    const status = col.status >= 0 ? String(r[col.status] ?? "") : "";
+    if (/غير مفوتر|unbilled|pending/i.test(status)) {
+      pending++;
+      continue;
+    }
+    const isCredit = /\bCR\b/i.test(raw);
+    const dates = [a, b].filter(Boolean).sort();
+    out.push({
+      date: dates[0],
+      postDate: dates[dates.length - 1],
+      description: col.desc >= 0 ? String(r[col.desc] ?? "") : "",
+      credit: isCredit ? amount : 0,
+      debit: isCredit ? 0 : amount,
+      balance: null,
+    });
+  }
+  return { rows: out, pending };
+}
+
+async function readBankFile(file, account) {
   const XLSX = await import(XLSX_URL);
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, { type: "array", cellDates: true });
+  const sheets = wb.SheetNames.map((name) => XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: "" }));
+  const cardSheets = sheets.map((m) => ({ m, col: cardHeader(m) })).filter((x) => x.col);
+  // الكشفان لا يختلطان: ملف البطاقة لا يُقبل في الحساب الأساسي ولا العكس
+  if (account === "card") {
+    if (!cardSheets.length) throw new Error("هذا ليس كشف بطاقة ائتمانية (لا أجد «تاريخ العملية» و«تاريخ القيد»). إن كان كشف الحساب الأساسي فاختر «الحساب الأساسي».");
+    let rows = [];
+    let pending = 0;
+    for (const { m, col } of cardSheets) {
+      const res = cardRowsFromSheet(m, col);
+      rows = rows.concat(res.rows);
+      pending += res.pending;
+    }
+    if (!rows.length) throw new Error("الملف لا يحوي عمليات مقيّدة.");
+    return { rows, pending };
+  }
+  if (cardSheets.length) throw new Error("هذا كشف البطاقة الائتمانية — اختر «البطاقة الائتمانية (عهدة)» من خانة الحساب ثم ارفعه، حتى لا يختلط بالحساب الأساسي.");
   let rows = [];
   let lastError = null;
-  for (const name of wb.SheetNames) {
-    const matrix = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: "" });
+  for (const matrix of sheets) {
     try {
       rows = rows.concat(rowsFromSheet(matrix));
     } catch (e) {
@@ -147,7 +222,7 @@ async function readBankFile(file) {
     }
   }
   if (!rows.length) throw lastError ?? new Error("الملف لا يحوي حركات.");
-  return rows;
+  return { rows, pending: 0 };
 }
 
 async function upload(event) {
@@ -159,8 +234,9 @@ async function upload(event) {
   const button = event.target.querySelector("button[type=submit]");
   setBusy(button, true);
   try {
-    const rows = await readBankFile(file);
-    const res = await api("/bank/import", { method: "POST", body: { branchId: state.branchId(), rows, fileName: file.name } });
+    const account = el("bank-account").value === "card" ? "card" : "main";
+    const { rows, pending } = await readBankFile(file, account);
+    const res = await api("/bank/import", { method: "POST", body: { branchId: state.branchId(), account, rows, pendingSkipped: pending, fileName: file.name } });
     setAlert(alertBox(), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
     if (res.ok) {
       input.value = "";
@@ -403,7 +479,7 @@ function filteredPurchases(d) {
 function purchaseResult(s) {
   // «بدون مطابقة» مثبّتة عمداً لا تُعدّ خللاً؛ غيرها يحتاج اختيار المورد في «تثبيت الجهات»
   if (!s.invoiceCount) return s.unlinked ? badge("بلا فاتورة — مثبّتة") : badge("دفعة بلا فاتورة — اختر المورد في «تثبيت الجهات»", "badge--warn");
-  if (!s.payments) return badge("فاتورة لم تُدفع من البنك", "");
+  if (!s.payments) return badge("فاتورة لم تُدفع من البنك ولا البطاقة", "");
   return diffBadge(s.difference, s.invoices);
 }
 
@@ -487,12 +563,12 @@ function purchasesCard(d) {
         "div",
         { className: "fin-tiles" },
         tile("الفواتير", money(totalInv), "", `${lines.filter((l) => l.kind === "invoice").length} فاتورة`),
-        tile("المدفوع من البنك", money(totalPaid), "", `${lines.filter((l) => l.kind === "payment").length} تحويل`),
-        tile("الفرق", money(Math.abs(totalPaid - totalInv)), totalPaid - totalInv < -0.01 ? "warn" : "good", totalPaid - totalInv < -0.01 ? "فواتير لم تُدفع بعد من البنك" : totalPaid - totalInv > 0.01 ? "مدفوع أكثر من الفواتير المسجّلة" : "مطابق"),
+        tile("المدفوع (بنك + بطاقة)", money(totalPaid), "", `${lines.filter((l) => l.kind === "payment").length} دفعة`),
+        tile("الفرق", money(Math.abs(totalPaid - totalInv)), totalPaid - totalInv < -0.01 ? "warn" : "good", totalPaid - totalInv < -0.01 ? "فواتير لم تُدفع بعد من البنك أو البطاقة" : totalPaid - totalInv > 0.01 ? "مدفوع أكثر من الفواتير المسجّلة" : "مطابق"),
         tile("الموردون", String(summary.length)),
       ),
       table(
-        ["المورد", "الفواتير (العدد)", "المدفوع من البنك (العدد)", "النتيجة"],
+        ["المورد", "الفواتير (العدد)", "المدفوع من البنك والبطاقة (العدد)", "النتيجة"],
         summary.map((s) =>
           h(
             "tr",
@@ -542,7 +618,7 @@ function purchasesCard(d) {
       h("button", { type: "button", className: "btn btn--ghost btn--xs", onClick: () => printPurchases(d) }, "طباعة"),
     ),
     body,
-    h("p", { className: "hint" }, "الفواتير من مشتريات فوديكس (بتاريخ الفاتورة) واستلام البضاعة غير النقدي، والتحويلات من كشف البنك. الفلاتر تعمل داخل الفترة المحمّلة أعلى الصفحة («من / إلى» ثم «عرض»). اختر اسم المورد في «تثبيت الجهات» من قائمة أسماء الفواتير حتى تلتقي الدفعة بفاتورتها، أو «بدون مطابقة» إن لم تكن لها فاتورة."),
+    h("p", { className: "hint" }, "الفواتير من مشتريات فوديكس (بتاريخ الفاتورة) واستلام البضاعة غير النقدي، والدفعات من كشف البنك ومن كشف البطاقة الائتمانية (للتاجر المثبّت مورده). الفلاتر تعمل داخل الفترة المحمّلة أعلى الصفحة («من / إلى» ثم «عرض»). اختر اسم المورد في «تثبيت الجهات» من قائمة أسماء الفواتير حتى تلتقي الدفعة بفاتورتها، أو «بدون مطابقة» إن لم تكن لها فاتورة."),
   );
   draw();
   return card;
@@ -583,6 +659,189 @@ function custodyCard(d) {
         ]
       : null,
     h("p", { className: "hint" }, "المقارنة هنا بالمجموع: ما حُوِّل من البنك للبطاقة والعهد مقابل فواتير الموردين التي لم يخرج لها تحويل بنكي في الفترة. لتحويل أي جهة إلى عهدة اختر لها بند «عهدة» في «تثبيت الجهات» واكتب اسم العهدة."),
+  );
+}
+
+/* ── حساب البطاقة الائتمانية (عهدة) ───────────────────────────── */
+
+const cardView = { status: "", size: 10, page: 1 };
+const CARD_STATUS = {
+  matched: ["مطابقة لفاتورة", "badge--ok"],
+  no_invoice: ["لا فاتورة مقابلة", "badge--disputed"],
+  no_invoice_ok: ["بلا فاتورة — مثبّتة", ""],
+  directed: ["موجّهة", "badge--ok"],
+  pending: ["تحتاج تثبيتاً", "badge--warn"],
+};
+
+function printCard(d) {
+  const c = d.card;
+  const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+  const t = c.totals;
+  const items = c.charges.filter((x) => !cardView.status || x.status === cardView.status);
+  const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>كشف عهدة البطاقة الائتمانية</title>
+<style>@page{size:A4;margin:12mm}body{font-family:Tahoma,Arial,sans-serif;color:#111}h1{font-size:18px;margin:0 0 4px}h3{font-size:14px;margin:16px 0 6px}.meta{font-size:12px;color:#444}
+table{width:100%;border-collapse:collapse;font-size:11px}th,td{border:1px solid #999;padding:4px;text-align:right}th{background:#eee}.sign{margin-top:28px;font-size:12px;display:flex;justify-content:space-between}</style></head>
+<body><h1>كشف عهدة البطاقة الائتمانية${c.custodian ? ` — ${esc(c.custodian)}` : ""}</h1>
+<div class="meta">الفترة ${esc(d.from)} إلى ${esc(d.to)}${cardView.status ? ` · ${esc(CARD_STATUS[cardView.status][0])}` : ""}</div>
+<h3>الملخّص</h3>
+<table><tbody>
+<tr><th>المسدَّد للبطاقة من الحساب الأساسي</th><td>${esc(money(t.funded))}</td><th>المصروف بالبطاقة</th><td>${esc(money(t.spent))}</td></tr>
+<tr><th>مطابق لفواتير الموردين</th><td>${esc(money(t.matched))}</td><th>موجّه كمصروف</th><td>${esc(money(t.directed))}</td></tr>
+<tr><th>يحتاج فاتورة أو توجيهاً (على العهدة)</th><td>${esc(money(t.open))} (${t.openCount})</td><th>مرتجعات للبطاقة</th><td>${esc(money(t.refunds))}</td></tr>
+</tbody></table>
+<h3>العمليات (${items.length})</h3>
+<table><thead><tr><th>تاريخ الشراء</th><th>التاجر</th><th>المبلغ</th><th>البند / المورد</th><th>الفاتورة المقابلة</th><th>الحالة</th></tr></thead>
+<tbody>${items.map((x) => `<tr><td>${esc(x.date)}</td><td>${esc(x.merchant)}</td><td>${esc(money(x.amount))}</td><td>${esc(x.mappedName || x.categoryLabel)}</td><td>${esc(x.invoices.map((i) => `${i.date} ${i.reference}`).join(" + ") || "—")}</td><td>${esc(CARD_STATUS[x.status][0])}</td></tr>`).join("") || '<tr><td colspan="6">لا عمليات.</td></tr>'}</tbody></table>
+<div class="sign"><span>المسؤول عن البطاقة: ....................</span><span>المالك: ....................</span></div>
+<script>window.onload=()=>window.print()</script></body></html>`;
+  const w = window.open("", "_blank");
+  if (!w) return setAlert(alertBox(), "اسمح بالنوافذ المنبثقة للطباعة.", "warn");
+  w.document.write(html);
+  w.document.close();
+}
+
+/**
+ * قسم كشف البطاقة: السداد ↔ تحويلات الحساب الأساسي، تثبيت التجّار على الموردين،
+ * والعمليات ↔ الفواتير. ما بقي بلا فاتورة ولا توجيه يبقى على عهدة المسؤول.
+ */
+function cardCard(d) {
+  const c = d.card;
+  if (!c) return null;
+  const t = c.totals;
+  const editable = state.can("settlements.manage");
+  const who = c.custodian || "المسؤول عن البطاقة";
+
+  const custodian = h("input", { type: "text", className: "bank-name", placeholder: "مثال: صالح — مدير الفرع", disabled: !editable });
+  custodian.value = c.custodian;
+  const saveCustodian = h("button", { type: "button", className: "btn btn--ghost btn--xs" }, "حفظ");
+  saveCustodian.addEventListener("click", async () => {
+    setBusy(saveCustodian, true);
+    const res = await api("/bank/card-custodian", { method: "PUT", body: { branchId: state.branchId(), name: custodian.value.trim() } });
+    setBusy(saveCustodian, false);
+    setAlert(alertBox(), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
+    if (res.ok) await loadBank();
+  });
+
+  // السداد
+  const fundingRows = [
+    ...c.funding.map((f) =>
+      h("tr", {}, h("td", {}, f.date), h("td", {}, money(f.amount)), h("td", {}, f.transferDate ? [badge("مطابق", "badge--ok"), ` تحويل ${f.transferDate}`] : badge("لا تحويل مقابل في كشف الحساب الأساسي", "badge--disputed"))),
+    ),
+    ...c.transfersOnly.map((x) => h("tr", {}, h("td", {}, x.date), h("td", {}, money(x.amount)), h("td", {}, badge("تحويل من الحساب الأساسي لم يصل البطاقة", "badge--disputed")))),
+  ];
+
+  // التجّار
+  let suggestions = 0;
+  const merchantRows = c.merchants.map((m) => {
+    const cat = h("select", { disabled: !editable }, Object.entries(d.categoryLabels).map(([k, v]) => h("option", { value: k, selected: k === m.rule.category }, v)));
+    const name = nameControl(d, { category: m.rule.category, value: m.rule.mappedName, suggested: m.suggestedName, disabled: !editable });
+    cat.addEventListener("change", () => name.sync(cat.value));
+    if (m.suggestedName) suggestions++;
+    const status = m.rule.confirmed ? badge("مثبّت", "badge--ok") : m.suggestedName ? badge("اقتراح مورد بتطابق المبالغ — راجعه", "badge--warn") : badge("يحتاج تثبيتاً", "badge--warn");
+    const tr = h("tr", {}, h("td", {}, m.counterparty), h("td", {}, String(m.count)), h("td", {}, money(m.total)), h("td", {}, cat), h("td", {}, name.node), h("td", {}, status));
+    tr._rule = () => ({ counterparty: m.counterparty, category: cat.value, mappedName: name.value(cat.value), lagDays: 0 });
+    return tr;
+  });
+  const saveMerchants = h("button", { type: "button", className: "btn btn--primary btn--sm" }, "تثبيت التجّار");
+  saveMerchants.addEventListener("click", async () => {
+    setBusy(saveMerchants, true);
+    const res = await api("/bank/rules", { method: "PUT", body: { branchId: state.branchId(), rules: merchantRows.map((r) => r._rule()) } });
+    setBusy(saveMerchants, false);
+    setAlert(alertBox(), res.ok ? res.message : res.error, res.ok ? "ok" : "error");
+    if (res.ok) await loadBank();
+  });
+
+  // العمليات
+  const list = h("div");
+  const headers = ["تاريخ الشراء", "التاجر", "المبلغ", "البند / المورد", "الفاتورة المقابلة", "الحالة", ...(editable ? [""] : [])];
+  const statusSelect = h("select", {}, h("option", { value: "" }, "كل العمليات"), Object.entries(CARD_STATUS).map(([k, v]) => h("option", { value: k }, v[0])));
+  statusSelect.value = cardView.status;
+  const sizeSelect = h("select", { className: "pager__select" }, [5, 10, 25, 100].map((n) => h("option", { value: String(n) }, String(n))));
+  sizeSelect.value = String(cardView.size);
+  const draw = () => {
+    const items = c.charges.filter((x) => !cardView.status || x.status === cardView.status);
+    const last = Math.max(1, Math.ceil(items.length / cardView.size));
+    cardView.page = Math.min(Math.max(1, cardView.page), last);
+    const start = (cardView.page - 1) * cardView.size;
+    const nav = (text, step, disabled) => h("button", { type: "button", className: "btn btn--ghost btn--xs pager__nav", disabled, onClick: () => ((cardView.page += step), draw()) }, text);
+    list.replaceChildren(
+      table(
+        headers,
+        items.slice(start, start + cardView.size).map((x) => {
+          const [text, tone] = CARD_STATUS[x.status];
+          const tr = h(
+            "tr",
+            { title: x.postDate && x.postDate !== x.date ? `تاريخ القيد ${x.postDate}` : "" },
+            h("td", {}, x.date),
+            h("td", {}, x.merchant),
+            h("td", {}, money(x.amount)),
+            h("td", {}, x.mappedName ? `${x.categoryLabel} — ${x.mappedName}` : x.categoryLabel, x.overridden ? [" ", badge("موجّهة يدوياً", "badge--ok")] : null),
+            h("td", {}, x.invoices.length ? x.invoices.map((i) => `${i.date}${i.reference ? ` · ${i.reference}` : ""}`).join(" + ") : "—"),
+            h("td", {}, badge(text, tone)),
+          );
+          if (editable) {
+            const edit = h("button", { type: "button", className: "btn btn--ghost btn--xs", title: "توجيه هذه العملية وحدها لبند أو مورد غير قاعدة تاجرها" }, "توجيه");
+            edit.addEventListener("click", () => {
+              if (tr.nextSibling?._editorFor === x.id) return tr.nextSibling.remove();
+              const row = directionEditor(d, { ...x, credit: 0, debit: x.amount }, headers.length);
+              row._editorFor = x.id;
+              tr.after(row);
+            });
+            tr.append(h("td", {}, edit));
+          }
+          return tr;
+        }),
+      ),
+      items.length
+        ? h(
+            "div",
+            { className: "pager" },
+            h("span", { className: "pager__range" }, `${start + 1}–${Math.min(items.length, start + cardView.size)} من ${items.length}`),
+            h("div", { className: "pager__pages" }, nav("السابق", -1, cardView.page <= 1), nav("التالي", 1, cardView.page >= last)),
+            h("label", { className: "pager__size" }, h("span", {}, "عدد السطور"), sizeSelect),
+          )
+        : h("p", { className: "empty" }, "لا عمليات بهذه الحالة."),
+    );
+  };
+  statusSelect.addEventListener("change", () => ((cardView.status = statusSelect.value), (cardView.page = 1), draw()));
+  sizeSelect.addEventListener("change", () => ((cardView.size = Number(sizeSelect.value)), (cardView.page = 1), draw()));
+  draw();
+
+  return h(
+    "section",
+    { className: "card" },
+    h("h3", { className: "card__title card__title--sm" }, `حساب البطاقة الائتمانية — عهدة ${who}`),
+    h("div", { className: "row row--wrap" }, h("label", { className: "field field--sm" }, h("span", { className: "field__label" }, "المسؤول عن البطاقة (العهدة عليه)"), custodian), editable ? saveCustodian : null),
+    h(
+      "div",
+      { className: "fin-tiles" },
+      tile("المسدَّد للبطاقة", money(t.funded), "", `${c.funding.length} دفعة سداد`),
+      tile("المصروف بالبطاقة", money(t.spent), "", `${c.charges.length} عملية`),
+      tile("مطابق لفواتير الموردين", money(t.matched), "good"),
+      tile("موجّه كمصروف", money(t.directed)),
+      tile("يحتاج فاتورة أو توجيهاً", money(t.open), t.open > 0.01 ? "bad" : "good", t.open > 0.01 ? `${t.openCount} عملية على عهدة ${who}` : "لا شيء معلّق"),
+      tile("صافي الفترة", money(Math.abs(t.net)), "", Math.abs(t.net) < 0.01 ? "المصروف = المسدَّد" : t.net > 0 ? "صُرف أكثر مما سُدّد (باقٍ على البطاقة)" : "سُدّد أكثر مما صُرف"),
+    ),
+    h("h4", { className: "card__title card__title--xs" }, "سداد البطاقة ↔ التحويلات من الحساب الأساسي"),
+    fundingRows.length ? table(["التاريخ", "المبلغ", "المطابقة"], fundingRows) : h("p", { className: "empty" }, "لا سداد للبطاقة في هذه الفترة."),
+    h("h4", { className: "card__title card__title--xs" }, `تثبيت تجّار البطاقة (${t.unconfirmed} بانتظار التثبيت)`),
+    h("p", { className: "hint" }, "اسم التاجر في كشف البطاقة بالإنجليزية، فاختر له المورد كما في الفواتير مرة واحدة ثم «تثبيت التجّار»؛ بعدها تُطابق كل عملية بفاتورتها تلقائياً. ما ليس مورداً (وقود، مصروف…) اختر له بنده واكتب توجيهه."),
+    suggestions ? h("p", { className: "hint" }, `اقترح البرنامج المورد لـ${suggestions} تاجر لأن مبالغ عملياته تطابق فواتيره — راجع الاقتراح ثم ثبّت.`) : null,
+    table(["التاجر في كشف البطاقة", "عدد", "المبلغ", "البند", "المورد / التوجيه", "الحالة"], merchantRows),
+    editable ? h("div", { className: "row" }, saveMerchants) : null,
+    h("div", { className: "card__head" }, h("h4", { className: "card__title card__title--xs" }, `عمليات البطاقة ↔ الفواتير (${c.charges.length})`), h("div", { className: "row row--wrap" }, statusSelect, h("button", { type: "button", className: "btn btn--ghost btn--xs", onClick: () => printCard(d) }, "طباعة كشف العهدة"))),
+    list,
+    c.invoicesWithoutCharge.length
+      ? [
+          h("h4", { className: "card__title card__title--xs" }, `فواتير موردي البطاقة بلا عملية مقابلة (${c.invoicesWithoutCharge.length})`),
+          table(
+            ["التاريخ", "المورد", "المبلغ", "المرجع", "المصدر"],
+            c.invoicesWithoutCharge.map((i) => h("tr", {}, h("td", {}, i.date), h("td", {}, i.supplier), h("td", {}, money(i.amount)), h("td", {}, i.reference || "—"), h("td", {}, i.source))),
+          ),
+          h("p", { className: "hint" }, "فاتورة مسجّلة لمورد يُدفع له بالبطاقة ولم تظهر لها عملية بالمبلغ نفسه: دُفعت نقداً أو بتحويل، أو مبلغها يختلف عن المخصوم، أو لم تُدفع بعد."),
+        ]
+      : null,
+    h("p", { className: "hint" }, "المطابقة بالمبلغ نفسه وأقرب تاريخ (الفاتورة حتى 4 أيام قبل الشراء أو يومين بعد القيد)، وكل فاتورة لعملية واحدة. العمليات «غير المفوترة» في الكشف تُترك حتى تُقيَّد."),
   );
 }
 
@@ -703,7 +962,10 @@ export async function loadBank() {
   if (res.startDate && el("bank-from").value < res.startDate) el("bank-from").value = res.startDate;
   const t = res.totals;
   if (!t.transactions) {
-    box.replaceChildren(h("p", { className: "empty" }, "لا حركات بنك في هذه الفترة — ارفع كشف الحساب أعلاه."));
+    // كشف البطاقة وحده مرفوع: يُعرض قسمه، والمطابقة مع الحساب الأساسي تكتمل برفع كشفه
+    box.replaceChildren(
+      ...[h("p", { className: "empty" }, "لا حركات للحساب الأساسي في هذه الفترة — ارفع كشف الحساب أعلاه."), cardCard(res)].filter(Boolean),
+    );
     return;
   }
   const salesExpected = res.sales.reduce((s, x) => s + x.expected, 0);
@@ -722,6 +984,7 @@ export async function loadBank() {
     partiesCard(res),
     salesCard(res),
     purchasesCard(res),
+    cardCard(res),
     custodyCard(res),
     categoriesCard(res),
     transactionsCard(res),
@@ -732,9 +995,11 @@ export async function loadBank() {
 async function removePeriod(button) {
   const from = el("bank-from").value;
   const to = el("bank-to").value;
-  if (!confirm(`حذف حركات البنك من ${from} إلى ${to}؟ (أسماء الجهات المثبّتة تبقى)`)) return;
+  const account = el("bank-account").value === "card" ? "card" : "main";
+  const what = account === "card" ? "عمليات كشف البطاقة الائتمانية" : "حركات الحساب الأساسي";
+  if (!confirm(`حذف ${what} من ${from} إلى ${to}؟ (أسماء الجهات المثبّتة تبقى)`)) return;
   setBusy(button, true);
-  const q = new URLSearchParams({ from, to });
+  const q = new URLSearchParams({ from, to, account });
   if (state.branchId()) q.set("branchId", state.branchId());
   const res = await api(`/bank/transactions?${q}`, { method: "DELETE" });
   setBusy(button, false);
