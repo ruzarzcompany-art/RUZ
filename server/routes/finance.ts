@@ -4185,7 +4185,7 @@ financeRouter.get(
     const { from, to } = monthBounds(period.year, period.month);
     const lastDay = to < today ? to : today;
 
-    const [closings, expenseRows] = await Promise.all([
+    const [closings, legacyExpenseRows, lineExpenseRows] = await Promise.all([
       db
         .select({
           id: cashierClosings.id,
@@ -4220,7 +4220,11 @@ financeRouter.get(
             lte(cashExpenses.businessDate, to),
           ),
         ),
+      closingExpenseLines(branchId, from, to),
     ]);
+    // المصدر نفسه الذي يقرؤه «إقفال الشهر»: مصاريف الدرج من تقفيل اليوم + سجل المصاريف،
+    // حتى لا يختلف رقم المصاريف والمتبقي النقدي بين «الملخّص» و«إقفال الشهر».
+    const expenseRows = [...lineExpenseRows.map((row) => ({ businessDate: row.businessDate, amount: row.amount })), ...legacyExpenseRows];
 
     const num = (value: unknown) => Number(value) || 0;
     const days = new Map<string, { date: string; sales: number; cash: number; card: number; delivery: number; difference: number; expenses: number; closings: number }>();
