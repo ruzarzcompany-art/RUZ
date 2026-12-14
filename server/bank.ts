@@ -11,13 +11,18 @@
  *   - المسحوبات ↔ مشتريات الموردين (مشتريات فوديكس + استلام البضاعة غير النقدي).
  *   - سداد البطاقة الائتمانية والعهد ↔ فواتير الموردين التي لم تُدفع من البنك.
  *
+ * حساب البطاقة الائتمانية (account = card) كشف مستقل لا يدخل أي مطابقة للحساب
+ * الأساسي: سداده الوارد يُقابَل بتحويلات «سداد بطاقة ائتمانية» من الحساب الأساسي،
+ * ومشترياته تُقابَل بفواتير الموردين فاتورةً فاتورة، وما بقي بلا فاتورة ولا توجيه
+ * يبقى على عهدة المسؤول عن البطاقة.
+ *
  * التوجيه: لكل جهة «اسم مطابق» يُختار من أسماء الفواتير (أو يُترك فارغاً عمداً)،
  * ولأي حركة بعينها توجيه يدوي يغلب قاعدة جهتها (override_category/override_name).
  */
 
 import { and, asc, eq, gte, lte, ne, sql } from "drizzle-orm";
 import { getDb } from "../db/index.js";
-import { bankRules, bankTransactions, foodicsStockDocs, purchaseReceipts } from "../db/schema.js";
+import { bankRules, bankTransactions, financeSettings, foodicsStockDocs, purchaseReceipts } from "../db/schema.js";
 import { foodicsDaySales } from "./foodics.js";
 import { clampFrom, financeStartDate } from "./financeStart.js";
 
@@ -39,7 +44,13 @@ export const BANK_CATEGORIES: Record<string, string> = {
   other: "أخرى",
 };
 
-export type BankRowInput = { date: string; description: string; credit: number; debit: number; balance: number | null };
+export type BankAccount = "main" | "card";
+export const asBankAccount = (v: unknown): BankAccount => (v === "card" ? "card" : "main");
+/** اسم الجهة الموحّد لسداد البطاقة كما يظهر في كشف البطاقة نفسه (PAYMENT RECEIVED). */
+export const CARD_PAYMENT = "سداد وارد للبطاقة";
+
+/** postDate: تاريخ القيد في كشف البطاقة (يتأخر عن تاريخ الشراء يومين أو ثلاثة). */
+export type BankRowInput = { date: string; description: string; credit: number; debit: number; balance: number | null; postDate?: string | null };
 
 const squash = (s: string) => s.replace(/\s+/g, " ").trim();
 export const norm = (s: string) =>
@@ -89,6 +100,21 @@ export function suggestRule(counterparty: string, description: string, isCredit:
   if (has("كهرباء", "مياه", "stc", "موبايلي", "زين", "جوباي", "اتصالات")) return { category: "utilities", mappedName: "", lagDays: 0 };
   if (has("small medium enterprises", "منشات")) return { category: "other_income", mappedName: "", lagDays: 0 };
   return isCredit ? { category: "other_income", mappedName: "", lagDays: 0 } : { category: "supplier", mappedName: counterparty, lagDays: 0 };
+}
+
+/** كشف البطاقة: الوصف هو اسم التاجر نفسه، والسداد الوارد سطر «PAYMENT RECEIVED». */
+export function parseCardDescription(raw: string) {
+  const d = squash(raw);
+  if (/^payment received/i.test(d)) return { kind: "سداد وارد", counterparty: CARD_PAYMENT };
+  return { kind: "عملية بطاقة", counterparty: d.slice(0, 120) };
+}
+
+/** اقتراح بند عملية البطاقة حين لا توجد قاعدة مثبّتة لتاجرها. */
+export function suggestCardRule(counterparty: string) {
+  if (counterparty === CARD_PAYMENT) return { category: "credit_card", mappedName: "", lagDays: 0 };
+  if (/fuel|petrol|mhrwqat|محروقات|وقود/i.test(counterparty)) return { category: "operating_expenses", mappedName: "وقود", lagDays: 0 };
+  // اسم التاجر بالإنجليزية والفواتير بالعربية: المورد يُقترح بتطابق المبالغ ثم يثبّته المالك
+  return { category: "supplier", mappedName: "", lagDays: 0 };
 }
 
 /** كلمات عامة لا تميّز مورداً عن آخر (بعد التوحيد بـ norm). */
@@ -157,17 +183,41 @@ export function txRule(
   return r ? { category: r.category, mappedName: r.mappedName, lagDays: r.lagDays, overridden: false } : null;
 }
 
-export async function importBankRows(branchId: number, rows: BankRowInput[], employeeId: number | null) {
+export async function importBankRows(branchId: number, rows: BankRowInput[], employeeId: number | null, account: BankAccount = "main") {
   const db = getDb();
   let inserted = 0;
   let skipped = 0;
+  // كشف البطاقة بلا رصيد ولا مرجع: عمليتان متطابقتان في اليوم نفسه تُميَّزان بترتيبهما
+  const seen = new Map<string, number>();
   const values = rows.map((r) => {
-    const p = parseDescription(r.description);
     const credit = round2(Math.abs(r.credit || 0));
     const debit = round2(Math.abs(r.debit || 0));
+    if (account === "card") {
+      const p = parseCardDescription(r.description);
+      const post = r.postDate ?? "";
+      const base = ["card", r.date, credit, debit, post, squash(r.description).slice(0, 160)].join("|");
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
+      return {
+        branchId,
+        account,
+        txDate: r.date,
+        description: squash(r.description).slice(0, 2000),
+        credit,
+        debit,
+        balance: null,
+        counterparty: p.counterparty,
+        kind: p.kind,
+        reference: post,
+        fingerprint: `${base}|${n}`,
+        uploadedByEmployeeId: employeeId,
+      };
+    }
+    const p = parseDescription(r.description);
     const fingerprint = [r.date, credit, debit, r.balance ?? "", p.reference || squash(r.description).slice(0, 160)].join("|");
     return {
       branchId,
+      account,
       txDate: r.date,
       description: squash(r.description).slice(0, 2000),
       credit,
@@ -216,7 +266,7 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
   const txs = await db
     .select()
     .from(bankTransactions)
-    .where(and(eq(bankTransactions.branchId, branchId), gte(bankTransactions.txDate, from), lte(bankTransactions.txDate, addDays(to, 7))))
+    .where(and(eq(bankTransactions.branchId, branchId), eq(bankTransactions.account, "main"), gte(bankTransactions.txDate, from), lte(bankTransactions.txDate, addDays(to, 7))))
     .orderBy(asc(bankTransactions.txDate), asc(bankTransactions.id));
   const rules = await loadRules(branchId);
   /** قاعدة الجهة (بلا التوجيه اليدوي للحركة) — عليها يُبنى جدول «تثبيت الجهات». */
@@ -377,6 +427,15 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
     if (unlinked) s.unlinked = true;
     purchaseLines.push({ supplier: s.supplier, kind: "payment", date: t.txDate, reference: t.reference || t.kind, amount: round2(t.debit), source: "تحويل بنكي", unlinked });
   }
+  // مشتريات البطاقة الائتمانية المثبّت موردها تُحسب سداداً لفواتيره (من العهدة لا من البنك)
+  const card = await reconcileCard(branchId, from, to, rules);
+  for (const c of card?.charges ?? []) {
+    if (c.category !== "supplier" || !c.mappedName) continue;
+    const s = sup(c.mappedName);
+    s.paid = round2(s.paid + c.amount);
+    s.payments++;
+    purchaseLines.push({ supplier: s.supplier, kind: "payment", date: c.date, reference: c.merchant, amount: c.amount, source: "البطاقة الائتمانية (عهدة)" });
+  }
   purchaseLines.sort((a, b) => b.date.localeCompare(a.date) || a.supplier.localeCompare(b.supplier, "ar"));
   const purchases = [...suppliers.values()]
     .map((s) => ({ ...s, sources: [...s.sources], difference: round2(s.paid - s.invoices) }))
@@ -411,6 +470,8 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
   const custodyAccounts = new Map<string, { name: string; category: string; funded: number; returned: number; count: number }>();
   for (const t of withRule) {
     if (t.rule.category !== "credit_card" && t.rule.category !== "custody") continue;
+    // كشف البطاقة مرفوع: سدادها يُطابَق في قسم «حساب البطاقة» عمليةً عملية، لا بالمجموع هنا
+    if (card && t.rule.category === "credit_card") continue;
     const name = t.rule.mappedName || (t.rule.category === "credit_card" ? "البطاقة الائتمانية" : t.counterparty);
     const a = custodyAccounts.get(norm(name)) ?? { name, category: t.rule.category, funded: 0, returned: 0, count: 0 };
     a.funded = round2(a.funded + t.debit);
@@ -455,6 +516,7 @@ export async function reconcile(branchId: number, fromRaw: string, to: string) {
       unpaidTotal,
       difference: round2(custodyFunded - unpaidTotal),
     },
+    card,
     directionNames,
     sales: sales.sort((a, b) => b.expected + b.received - (a.expected + a.received)),
     purchases,
@@ -514,12 +576,261 @@ export async function setTransactionDirection(branchId: number, id: number, cate
   return rows.length > 0;
 }
 
-export async function deleteTransactions(branchId: number, from: string, to: string) {
+export async function deleteTransactions(branchId: number, from: string, to: string, account: BankAccount = "main") {
   const db = getDb();
   const rows = await db
     .delete(bankTransactions)
-    .where(and(eq(bankTransactions.branchId, branchId), gte(bankTransactions.txDate, from), lte(bankTransactions.txDate, to)))
+    .where(and(eq(bankTransactions.branchId, branchId), eq(bankTransactions.account, account), gte(bankTransactions.txDate, from), lte(bankTransactions.txDate, to)))
     .returning({ id: bankTransactions.id });
   return rows.length;
 }
 
+
+/* ══ حساب البطاقة الائتمانية (عهدة) ═══════════════════════════════════ */
+
+export async function cardCustodian(branchId: number): Promise<string> {
+  const db = getDb();
+  const [row] = await db.select({ name: financeSettings.cardCustodian }).from(financeSettings).where(eq(financeSettings.branchId, branchId));
+  return row?.name ?? "";
+}
+
+export async function setCardCustodian(branchId: number, name: string) {
+  const db = getDb();
+  await db
+    .insert(financeSettings)
+    .values({ branchId, cardCustodian: name })
+    .onConflictDoUpdate({ target: financeSettings.branchId, set: { cardCustodian: name, updatedAt: new Date() } });
+}
+
+const dayGap = (a: string, b: string) => Math.round((Date.parse(`${a}T12:00:00Z`) - Date.parse(`${b}T12:00:00Z`)) / 86_400_000);
+
+export type CardInvoice = { supplier: string; date: string; amount: number; reference: string; source: string };
+export type CardCharge = { id: number; date: string; postDate: string; supplierKey: string; amount: number };
+
+/** فرق المبلغ المقبول بين عملية البطاقة وفاتورتها (كسور التقريب). */
+const AMOUNT_TOLERANCE = 0.05;
+/** الفاتورة قد تسبق الشراء بالبطاقة أو تُسجَّل بعده بأيام قليلة. */
+const inWindow = (invoiceDate: string, c: { date: string; postDate: string }) =>
+  invoiceDate >= addDays(c.date, -4) && invoiceDate <= addDays(c.postDate || c.date, 2);
+
+/**
+ * يقابل عمليات البطاقة بفواتير موردها: المبلغ نفسه وأقرب تاريخ، وكل فاتورة لعملية واحدة.
+ * ثم عملية واحدة سدّدت فاتورتين (مجموعهما = مبلغ العملية). دالة صِرفة بلا قاعدة بيانات.
+ */
+export function matchCardCharges(charges: CardCharge[], invoices: CardInvoice[]) {
+  const used = new Set<number>();
+  const result = new Map<number, CardInvoice[]>();
+  const pairs: Array<{ c: CardCharge; i: number; gap: number }> = [];
+  for (const c of charges) {
+    invoices.forEach((inv, i) => {
+      if (norm(inv.supplier) !== c.supplierKey) return;
+      if (Math.abs(inv.amount - c.amount) > AMOUNT_TOLERANCE || !inWindow(inv.date, c)) return;
+      pairs.push({ c, i, gap: Math.abs(dayGap(inv.date, c.date)) });
+    });
+  }
+  pairs.sort((a, b) => a.gap - b.gap || a.c.date.localeCompare(b.c.date) || a.c.id - b.c.id);
+  for (const p of pairs) {
+    if (used.has(p.i) || result.has(p.c.id)) continue;
+    used.add(p.i);
+    result.set(p.c.id, [invoices[p.i]]);
+  }
+  for (const c of charges) {
+    if (result.has(c.id)) continue;
+    const free = invoices.map((inv, i) => ({ inv, i })).filter((x) => !used.has(x.i) && norm(x.inv.supplier) === c.supplierKey && inWindow(x.inv.date, c));
+    search: for (let a = 0; a < free.length; a++) {
+      for (let b = a + 1; b < free.length; b++) {
+        if (Math.abs(free[a].inv.amount + free[b].inv.amount - c.amount) > AMOUNT_TOLERANCE) continue;
+        used.add(free[a].i);
+        used.add(free[b].i);
+        result.set(c.id, [free[a].inv, free[b].inv]);
+        break search;
+      }
+    }
+  }
+  return { result, used };
+}
+
+/** المورد الذي تطابق فواتيرُه مبالغَ عمليات هذا التاجر — يُقترح فقط إن كان واضحاً بلا منافس. */
+export function suggestCardSupplier(charges: Array<{ date: string; postDate: string; amount: number }>, invoices: CardInvoice[]): string {
+  const hits = new Map<string, { name: string; n: number }>();
+  for (const c of charges) {
+    const seen = new Set<string>();
+    for (const inv of invoices) {
+      const key = norm(inv.supplier);
+      if (seen.has(key) || Math.abs(inv.amount - c.amount) > AMOUNT_TOLERANCE || !inWindow(inv.date, c)) continue;
+      seen.add(key);
+      const h = hits.get(key) ?? { name: inv.supplier, n: 0 };
+      h.n++;
+      hits.set(key, h);
+    }
+  }
+  const ranked = [...hits.values()].sort((a, b) => b.n - a.n);
+  if (!ranked.length || (ranked[1] && ranked[1].n === ranked[0].n)) return "";
+  return ranked[0].n >= Math.min(2, charges.length) ? ranked[0].name : "";
+}
+
+/** يقابل سداد البطاقة الوارد في كشفها بتحويلات السداد الخارجة من الحساب الأساسي. */
+export function matchCardFunding(payments: Array<{ id: number; date: string; amount: number }>, transfers: Array<{ id: number; date: string; amount: number }>) {
+  const pairs: Array<{ p: number; t: number; gap: number }> = [];
+  payments.forEach((p, pi) =>
+    transfers.forEach((t, ti) => {
+      const gap = Math.abs(dayGap(p.date, t.date));
+      if (Math.abs(p.amount - t.amount) < 0.01 && gap <= 2) pairs.push({ p: pi, t: ti, gap });
+    }),
+  );
+  pairs.sort((a, b) => a.gap - b.gap || a.p - b.p || a.t - b.t);
+  const byPayment = new Map<number, number>();
+  const usedTransfers = new Set<number>();
+  for (const x of pairs) {
+    if (byPayment.has(x.p) || usedTransfers.has(x.t)) continue;
+    byPayment.set(x.p, x.t);
+    usedTransfers.add(x.t);
+  }
+  return { byPayment, usedTransfers };
+}
+
+async function loadInvoices(branchId: number, from: string, to: string): Promise<CardInvoice[]> {
+  const db = getDb();
+  const docDate = sql<string>`coalesce(${foodicsStockDocs.invoiceDate}, ${foodicsStockDocs.businessDate})`;
+  const docs = await db
+    .select({ party: foodicsStockDocs.party, supplierName: foodicsStockDocs.supplierName, state: foodicsStockDocs.state, total: foodicsStockDocs.total, date: docDate, reference: foodicsStockDocs.reference, invoiceNumber: foodicsStockDocs.invoiceNumber })
+    .from(foodicsStockDocs)
+    .where(and(eq(foodicsStockDocs.branchId, branchId), eq(foodicsStockDocs.kind, "purchase"), gte(docDate, from), lte(docDate, to)));
+  const receipts = await db
+    .select({ party: purchaseReceipts.supplier, total: purchaseReceipts.invoiceTotal, date: purchaseReceipts.businessDate, reference: purchaseReceipts.invoiceNumber })
+    .from(purchaseReceipts)
+    .where(and(eq(purchaseReceipts.branchId, branchId), ne(purchaseReceipts.paymentMethod, "cash"), gte(purchaseReceipts.businessDate, from), lte(purchaseReceipts.businessDate, to)));
+  const out: CardInvoice[] = [];
+  for (const d of docs) {
+    if (d.state === "cancelled") continue;
+    const supplier = (d.supplierName || d.party.split(" — أدخله ")[0]).trim();
+    if (!supplier || !d.date) continue;
+    out.push({ supplier, date: d.date, amount: round2(d.total), reference: [d.reference, d.invoiceNumber ? `فاتورة ${d.invoiceNumber}` : ""].filter(Boolean).join(" · "), source: "مشتريات فوديكس" });
+  }
+  for (const r of receipts) {
+    const supplier = (r.party ?? "").trim();
+    if (!supplier || !r.date) continue;
+    out.push({ supplier, date: r.date, amount: round2(r.total), reference: r.reference ?? "", source: "استلام البضاعة" });
+  }
+  return out;
+}
+
+/**
+ * مطابقة حساب البطاقة للفترة. null = لم يُرفع كشف بطاقة لهذه الفترة.
+ *   - السداد الوارد ↔ تحويلات «سداد بطاقة ائتمانية» من الحساب الأساسي (المبلغ نفسه ± يومان).
+ *   - المشتريات ↔ فواتير المورد المثبّت للتاجر.
+ *   - ما بقي بلا فاتورة ولا توجيه يبقى على عهدة المسؤول عن البطاقة.
+ */
+export async function reconcileCard(branchId: number, from: string, to: string, rules: Awaited<ReturnType<typeof loadRules>>) {
+  const db = getDb();
+  const around = await db
+    .select()
+    .from(bankTransactions)
+    .where(and(eq(bankTransactions.branchId, branchId), gte(bankTransactions.txDate, addDays(from, -3)), lte(bankTransactions.txDate, addDays(to, 3))))
+    .orderBy(asc(bankTransactions.txDate), asc(bankTransactions.id));
+  const cardAll = around.filter((t) => t.account === "card");
+  const cardTxs = cardAll.filter((t) => t.txDate >= from && t.txDate <= to);
+  if (!cardTxs.length) return null;
+
+  const ruleOf = (t: (typeof around)[number]): Rule => {
+    const r = txRule(t, rules);
+    if (r) return { category: r.category, mappedName: r.mappedName, lagDays: r.lagDays, confirmed: true, overridden: r.overridden };
+    const s = t.account === "card" ? suggestCardRule(t.counterparty) : suggestRule(t.counterparty, t.description, t.credit > 0);
+    return { ...s, confirmed: false, overridden: false };
+  };
+  const baseRuleOf = (t: (typeof around)[number]): Rule => {
+    const r = rules.get(t.counterparty);
+    if (r) return { category: r.category, mappedName: r.mappedName, lagDays: r.lagDays, confirmed: true, overridden: false };
+    return { ...suggestCardRule(t.counterparty), confirmed: false, overridden: false };
+  };
+
+  // ── السداد: كشف البطاقة ↔ الحساب الأساسي ──
+  const isPayment = (t: (typeof around)[number]) => t.credit > 0 && t.counterparty === CARD_PAYMENT;
+  const payments = cardAll.filter(isPayment).map((t) => ({ id: t.id, date: t.txDate, amount: t.credit }));
+  const transfers = around.filter((t) => t.account === "main" && t.debit > 0 && ruleOf(t).category === "credit_card").map((t) => ({ id: t.id, date: t.txDate, amount: t.debit }));
+  const fm = matchCardFunding(payments, transfers);
+  const inside = (d: string) => d >= from && d <= to;
+  const funding = payments
+    .map((p, i) => ({ ...p, transfer: fm.byPayment.has(i) ? transfers[fm.byPayment.get(i)!] : null }))
+    .filter((p) => inside(p.date))
+    .map((p) => ({ date: p.date, amount: p.amount, transferDate: p.transfer?.date ?? null }));
+  const transfersOnly = transfers.filter((t, i) => !fm.usedTransfers.has(i) && inside(t.date)).map((t) => ({ date: t.date, amount: t.amount }));
+
+  // ── المشتريات ↔ الفواتير ──
+  const invoices = await loadInvoices(branchId, addDays(from, -6), addDays(to, 3));
+  const purchases = cardTxs.filter((t) => t.debit > 0).map((t) => ({ t, rule: ruleOf(t) }));
+  const toMatch: CardCharge[] = purchases
+    .filter((x) => x.rule.category === "supplier" && x.rule.mappedName)
+    .map((x) => ({ id: x.t.id, date: x.t.txDate, postDate: x.t.reference, supplierKey: norm(x.rule.mappedName), amount: x.t.debit }));
+  const matched = matchCardCharges(toMatch, invoices);
+
+  const charges = purchases.map(({ t, rule }) => {
+    const inv = matched.result.get(t.id) ?? null;
+    let status: "matched" | "no_invoice" | "no_invoice_ok" | "directed" | "pending";
+    if (rule.category === "supplier") status = inv ? "matched" : rule.mappedName ? "no_invoice" : rule.confirmed ? "no_invoice_ok" : "pending";
+    else status = rule.confirmed ? "directed" : "pending";
+    return {
+      id: t.id,
+      date: t.txDate,
+      postDate: t.reference,
+      merchant: t.counterparty,
+      amount: t.debit,
+      category: rule.category,
+      categoryLabel: BANK_CATEGORIES[rule.category] ?? rule.category,
+      mappedName: rule.mappedName,
+      confirmed: rule.confirmed,
+      overridden: rule.overridden,
+      status,
+      invoices: inv?.map((i) => ({ date: i.date, reference: i.reference, amount: i.amount })) ?? [],
+    };
+  });
+
+  // التجّار: صف لكل تاجر ببنده ومورده (مثبّت أو مقترح بتطابق المبالغ)
+  const merchants = new Map<string, { counterparty: string; count: number; total: number; rule: Rule; suggestedName: string; charges: Array<{ date: string; postDate: string; amount: number }> }>();
+  for (const { t } of purchases) {
+    const m = merchants.get(t.counterparty) ?? { counterparty: t.counterparty, count: 0, total: 0, rule: baseRuleOf(t), suggestedName: "", charges: [] };
+    m.count++;
+    m.total = round2(m.total + t.debit);
+    m.charges.push({ date: t.txDate, postDate: t.reference, amount: t.debit });
+    merchants.set(t.counterparty, m);
+  }
+  for (const m of merchants.values()) {
+    if (m.rule.category === "supplier" && !m.rule.mappedName && !m.rule.confirmed) m.suggestedName = suggestCardSupplier(m.charges, invoices);
+  }
+
+  // فواتير موردي البطاقة داخل الفترة التي لم تقابلها عملية بطاقة
+  const cardSuppliers = new Set(toMatch.map((c) => c.supplierKey));
+  const invoicesWithoutCharge = invoices
+    .filter((inv, i) => !matched.used.has(i) && cardSuppliers.has(norm(inv.supplier)) && inside(inv.date))
+    .map((i) => ({ supplier: i.supplier, date: i.date, reference: i.reference, amount: i.amount, source: i.source }))
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  const sum = (list: Array<{ amount: number }>) => round2(list.reduce((a, x) => a + x.amount, 0));
+  const refunds = round2(cardTxs.filter((t) => t.credit > 0 && !isPayment(t)).reduce((a, t) => a + t.credit, 0));
+  const funded = sum(funding);
+  const spent = sum(charges);
+  const by = (...st: string[]) => sum(charges.filter((c) => st.includes(c.status)));
+  return {
+    custodian: await cardCustodian(branchId),
+    totals: {
+      transactions: cardTxs.length,
+      funded,
+      refunds,
+      spent,
+      matched: by("matched"),
+      directed: by("directed", "no_invoice_ok"),
+      open: by("no_invoice", "pending"),
+      openCount: charges.filter((c) => c.status === "no_invoice" || c.status === "pending").length,
+      /** موجب = صُرف بالبطاقة أكثر مما سُدّد لها في الفترة (يزيد الرصيد المستحق عليها) */
+      net: round2(spent - funded - refunds),
+      unconfirmed: [...merchants.values()].filter((m) => !m.rule.confirmed).length,
+    },
+    funding: funding.sort((a, b) => b.date.localeCompare(a.date)),
+    transfersOnly,
+    merchants: [...merchants.values()]
+      .map(({ charges: _c, ...m }) => m)
+      .sort((a, b) => Number(a.rule.confirmed) - Number(b.rule.confirmed) || b.total - a.total),
+    charges: charges.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id),
+    invoicesWithoutCharge,
+  };
+}

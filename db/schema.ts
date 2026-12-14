@@ -2516,6 +2516,8 @@ export const bankTransactions = pgTable(
     branchId: integer("branch_id")
       .notNull()
       .references(() => branches.id, { onDelete: "cascade" }),
+    /** main = الحساب الأساسي · card = حساب البطاقة الائتمانية (عهدة) — لا يختلطان في أي مطابقة */
+    account: text().notNull().default("main"),
     txDate: date("tx_date").notNull(),
     description: text().notNull().default(""),
     /** دائن (وارد) — موجب دائماً */
@@ -2577,6 +2579,8 @@ export const financeSettings = pgTable("finance_settings", {
     .primaryKey()
     .references(() => branches.id, { onDelete: "cascade" }),
   startDate: date("start_date"),
+  /** المسؤول عن البطاقة الائتمانية (العهدة عليه) — يظهر في كشف العهدة */
+  cardCustodian: text("card_custodian").notNull().default(""),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

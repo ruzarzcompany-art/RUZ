@@ -624,6 +624,8 @@ export async function syncBankTransfers(branchId: number, year: number, month: n
     .where(
       and(
         eq(bankTransactions.branchId, branchId),
+        // كشف البطاقة الائتمانية ليس إيداعات مبيعات — لا يدخل تسويات الشبكات والتطبيقات
+        eq(bankTransactions.account, "main"),
         gte(bankTransactions.txDate, from),
         lte(bankTransactions.txDate, shiftDate(to, maxLag)),
       ),

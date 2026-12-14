@@ -6,6 +6,10 @@
  *   PUT    /api/bank/rules         تثبيت أسماء الجهات وبنودها
  *   PUT    /api/bank/transactions/:id/direction  توجيه حركة واحدة (يغلب قاعدة جهتها)
  *   DELETE /api/bank/transactions  حذف حركات فترة (لإعادة الرفع)
+ *   PUT    /api/bank/card-custodian  المسؤول عن البطاقة الائتمانية (العهدة عليه)
+ *
+ * account = main (الحساب الأساسي) أو card (كشف البطاقة الائتمانية): كشفان منفصلان،
+ * ولا تُقبل حركات أحدهما في الآخر.
  */
 
 import { Router, type Response } from "express";
@@ -13,7 +17,7 @@ import { requireAuth, type AuthedRequest } from "../auth.js";
 import { clientIp, recordAudit } from "../audit.js";
 import { PERMISSIONS, requirePermission } from "../rbac.js";
 import { asDateOnly, asId, asNumber, asString } from "../validate.js";
-import { BANK_CATEGORIES, deleteTransactions, importBankRows, reconcile, saveRules, setTransactionDirection, type BankRowInput } from "../bank.js";
+import { asBankAccount, BANK_CATEGORIES, deleteTransactions, importBankRows, reconcile, saveRules, setCardCustodian, setTransactionDirection, type BankRowInput } from "../bank.js";
 import { businessDateNow } from "../dayClose.js";
 import { loadBranch } from "./surveillance.js";
 import { syncBankTransfersSince } from "./finance.js";
@@ -41,6 +45,7 @@ bankRouter.post("/bank/import", ...canManage, async (req: AuthedRequest, res: Re
     res.status(400).json({ ok: false, error: "اختر الفرع" });
     return;
   }
+  const account = asBankAccount(body.account);
   const raw = Array.isArray(body.rows) ? body.rows : [];
   const rows: BankRowInput[] = [];
   for (const r of raw.slice(0, 5000)) {
@@ -50,22 +55,40 @@ bankRouter.post("/bank/import", ...canManage, async (req: AuthedRequest, res: Re
     const credit = Math.abs(asNumber(x.credit) ?? 0);
     const debit = Math.abs(asNumber(x.debit) ?? 0);
     if (!date || (!credit && !debit)) continue;
-    rows.push({ date, description, credit, debit, balance: asNumber(x.balance) });
+    rows.push({ date, description, credit, debit, balance: account === "card" ? null : asNumber(x.balance), postDate: account === "card" ? asDateOnly(x.postDate) : null });
   }
   if (!rows.length) {
-    res.status(400).json({ ok: false, error: "لم أجد حركات في الملف. تأكد أنه كشف الحساب (التاريخ، الوصف، دائن، مدين، الرصيد)." });
+    res.status(400).json({
+      ok: false,
+      error:
+        account === "card"
+          ? "لم أجد عمليات في الملف. تأكد أنه كشف البطاقة الائتمانية (تاريخ العملية، المبلغ، الوصف، تاريخ القيد)."
+          : "لم أجد حركات في الملف. تأكد أنه كشف الحساب (التاريخ، الوصف، دائن، مدين، الرصيد).",
+    });
     return;
   }
-  const result = await importBankRows(branch.id, rows, req.employee!.id);
+  const result = await importBankRows(branch.id, rows, req.employee!.id, account);
   const dates = rows.map((r) => r.date).sort();
   await recordAudit({
     actorEmployeeId: req.employee!.id,
     action: "bank.import",
     entityType: "branch",
     entityId: branch.id,
-    after: { ...result, from: dates[0], to: dates[dates.length - 1], fileName: asString(body.fileName, 200) ?? "" },
+    after: { ...result, account, from: dates[0], to: dates[dates.length - 1], fileName: asString(body.fileName, 200) ?? "" },
     ipAddress: clientIp(req),
   });
+  if (account === "card") {
+    const pending = Math.max(0, Math.round(asNumber(body.pendingSkipped) ?? 0));
+    res.json({
+      ok: true,
+      ...result,
+      account,
+      from: dates[0],
+      to: dates[dates.length - 1],
+      message: `كشف البطاقة: أُضيفت ${result.inserted} عملية${result.skipped ? ` (وتُجوهلت ${result.skipped} مكررة رُفعت سابقاً)` : ""} من ${dates[0]} إلى ${dates[dates.length - 1]}.${pending ? ` وتُركت ${pending} عملية «غير مفوترة» حتى تُقيَّد وتظهر في الكشف القادم.` : ""}`,
+    });
+    return;
+  }
   const linked = await relink(branch.id);
   res.json({
     ok: true,
@@ -160,15 +183,36 @@ bankRouter.delete("/bank/transactions", ...canManage, async (req: AuthedRequest,
     res.status(400).json({ ok: false, error: "اختر الفرع والفترة" });
     return;
   }
-  const removed = await deleteTransactions(branch.id, from, to);
+  const account = asBankAccount(req.query.account);
+  const removed = await deleteTransactions(branch.id, from, to, account);
   await recordAudit({
     actorEmployeeId: req.employee!.id,
     action: "bank.delete",
     entityType: "branch",
     entityId: branch.id,
-    after: { from, to, removed },
+    after: { from, to, removed, account },
     ipAddress: clientIp(req),
   });
   await relink(branch.id);
-  res.json({ ok: true, removed, message: `حُذفت ${removed} حركة من ${from} إلى ${to}.` });
+  res.json({ ok: true, removed, message: `حُذفت ${removed} ${account === "card" ? "عملية من كشف البطاقة" : "حركة"} من ${from} إلى ${to}.` });
+});
+
+bankRouter.put("/bank/card-custodian", ...canManage, async (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const branch = await branchOf(req, body.branchId);
+  if (!branch) {
+    res.status(400).json({ ok: false, error: "اختر الفرع" });
+    return;
+  }
+  const name = (asString(body.name, 120) ?? "").trim();
+  await setCardCustodian(branch.id, name);
+  await recordAudit({
+    actorEmployeeId: req.employee!.id,
+    action: "bank.card_custodian",
+    entityType: "branch",
+    entityId: branch.id,
+    after: { name },
+    ipAddress: clientIp(req),
+  });
+  res.json({ ok: true, message: name ? `سُجّلت البطاقة عهدةً على ${name}.` : "أُزيل اسم المسؤول عن البطاقة." });
 });
