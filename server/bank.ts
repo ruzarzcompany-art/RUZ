@@ -609,26 +609,40 @@ export type CardCharge = { id: number; date: string; postDate: string; supplierK
 
 /** فرق المبلغ المقبول بين عملية البطاقة وفاتورتها (كسور التقريب). */
 const AMOUNT_TOLERANCE = 0.05;
+/** ضريبة القيمة المضافة: فواتير فوديكس تُسجَّل قبل الضريبة والبطاقة تُخصم شاملةً لها. */
+const VAT_RATE = 0.15;
+
+/**
+ * هل يساوي مبلغ الفاتورة (أو مجموع فاتورتين) المخصوم من البطاقة؟ يعيد الفرق، أو null إن لم يطابق.
+ * يُقبل المبلغ نفسه، أو المبلغ + 15٪ ضريبة مع هامش تقريب (ريال واحد أو 0.2٪ من المخصوم).
+ */
+export function cardAmountGap(invoiceAmount: number, charged: number): number | null {
+  const plain = Math.abs(invoiceAmount - charged);
+  if (plain <= AMOUNT_TOLERANCE) return plain;
+  const withVat = Math.abs(invoiceAmount * (1 + VAT_RATE) - charged);
+  return withVat <= Math.max(1, charged * 0.002) ? withVat : null;
+}
 /** الفاتورة قد تسبق الشراء بالبطاقة أو تُسجَّل بعده بأيام قليلة. */
 const inWindow = (invoiceDate: string, c: { date: string; postDate: string }) =>
   invoiceDate >= addDays(c.date, -4) && invoiceDate <= addDays(c.postDate || c.date, 2);
 
 /**
- * يقابل عمليات البطاقة بفواتير موردها: المبلغ نفسه وأقرب تاريخ، وكل فاتورة لعملية واحدة.
+ * يقابل عمليات البطاقة بفواتير موردها: المبلغ نفسه (أو + 15٪ ضريبة) وأقرب تاريخ، وكل فاتورة لعملية واحدة.
  * ثم عملية واحدة سدّدت فاتورتين (مجموعهما = مبلغ العملية). دالة صِرفة بلا قاعدة بيانات.
  */
 export function matchCardCharges(charges: CardCharge[], invoices: CardInvoice[]) {
   const used = new Set<number>();
   const result = new Map<number, CardInvoice[]>();
-  const pairs: Array<{ c: CardCharge; i: number; gap: number }> = [];
+  const pairs: Array<{ c: CardCharge; i: number; gap: number; off: number }> = [];
   for (const c of charges) {
     invoices.forEach((inv, i) => {
-      if (norm(inv.supplier) !== c.supplierKey) return;
-      if (Math.abs(inv.amount - c.amount) > AMOUNT_TOLERANCE || !inWindow(inv.date, c)) return;
-      pairs.push({ c, i, gap: Math.abs(dayGap(inv.date, c.date)) });
+      if (norm(inv.supplier) !== c.supplierKey || !inWindow(inv.date, c)) return;
+      const off = cardAmountGap(inv.amount, c.amount);
+      if (off === null) return;
+      pairs.push({ c, i, gap: Math.abs(dayGap(inv.date, c.date)), off });
     });
   }
-  pairs.sort((a, b) => a.gap - b.gap || a.c.date.localeCompare(b.c.date) || a.c.id - b.c.id);
+  pairs.sort((a, b) => a.gap - b.gap || a.off - b.off || a.c.date.localeCompare(b.c.date) || a.c.id - b.c.id);
   for (const p of pairs) {
     if (used.has(p.i) || result.has(p.c.id)) continue;
     used.add(p.i);
@@ -639,7 +653,7 @@ export function matchCardCharges(charges: CardCharge[], invoices: CardInvoice[])
     const free = invoices.map((inv, i) => ({ inv, i })).filter((x) => !used.has(x.i) && norm(x.inv.supplier) === c.supplierKey && inWindow(x.inv.date, c));
     search: for (let a = 0; a < free.length; a++) {
       for (let b = a + 1; b < free.length; b++) {
-        if (Math.abs(free[a].inv.amount + free[b].inv.amount - c.amount) > AMOUNT_TOLERANCE) continue;
+        if (cardAmountGap(free[a].inv.amount + free[b].inv.amount, c.amount) === null) continue;
         used.add(free[a].i);
         used.add(free[b].i);
         result.set(c.id, [free[a].inv, free[b].inv]);
@@ -657,7 +671,7 @@ export function suggestCardSupplier(charges: Array<{ date: string; postDate: str
     const seen = new Set<string>();
     for (const inv of invoices) {
       const key = norm(inv.supplier);
-      if (seen.has(key) || Math.abs(inv.amount - c.amount) > AMOUNT_TOLERANCE || !inWindow(inv.date, c)) continue;
+      if (seen.has(key) || cardAmountGap(inv.amount, c.amount) === null || !inWindow(inv.date, c)) continue;
       seen.add(key);
       const h = hits.get(key) ?? { name: inv.supplier, n: 0 };
       h.n++;
