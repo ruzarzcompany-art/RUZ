@@ -30,7 +30,7 @@ import {
   settlementFigures,
   unsettledSales,
 } from "../server/finance.js";
-import { CARD_PAYMENT, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
+import { CARD_PAYMENT, cardAmountGap, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
 import {
   MODULE_DELETE_GRADE,
   MODULE_INDEX,
@@ -762,6 +762,29 @@ check("البطاقة: اقتراح المورد بتطابق المبالغ، �
   assert.equal(m.byPayment.has(3), false);
   assert.equal(m.usedTransfers.has(3), false);
   return "اقتراح المراعي، 3 سدادات مطابقة، وسداد وتحويل بلا مقابل";
+});
+
+check("البطاقة: فاتورة فوديكس قبل الضريبة تُطابق المخصوم شاملاً 15٪", () => {
+  const supplierKey = norm("مؤسسة فروج الجزيرة للدواجن");
+  const inv = (date: string, amount: number, reference: string) => ({ supplier: "مؤسسة فروج الجزيرة للدواجن", date, amount, reference, source: "مشتريات فوديكس" });
+  const invoices = [inv("2026-12-08", 571.8, "A"), inv("2026-12-07", 804.2, "B"), inv("2026-12-01", 219.6, "C"), inv("2026-12-01", 1545.91, "D"), inv("2026-12-05", 1827, "E"), inv("2026-12-06", 700, "F")];
+  const charges = [
+    { id: 1, date: "2026-12-08", postDate: "2026-12-10", supplierKey, amount: 657.99 },
+    { id: 2, date: "2026-12-07", postDate: "2026-12-09", supplierKey, amount: 924.98 },
+    { id: 3, date: "2026-12-01", postDate: "2026-12-03", supplierKey, amount: 253 },
+    { id: 4, date: "2026-12-01", postDate: "2026-12-03", supplierKey, amount: 1777.72 },
+    { id: 5, date: "2026-12-05", postDate: "2026-12-07", supplierKey, amount: 2099.4 },
+    { id: 6, date: "2026-12-06", postDate: "2026-12-08", supplierKey, amount: 792.99 },
+  ];
+  const { result } = matchCardCharges(charges, invoices);
+  assert.deepEqual([1, 2, 3, 4, 5].map((id) => result.get(id)?.[0].reference), ["A", "B", "C", "D", "E"]);
+  // 700 × 1.15 = 805 ≠ 792.99: فرق حقيقي لا تقريب، فتبقى بلا فاتورة
+  assert.equal(result.has(6), false);
+  assert.equal(cardAmountGap(14.36, 16.5) !== null, true);
+  assert.equal(cardAmountGap(14.36, 19.5), null);
+  assert.equal(cardAmountGap(100, 100.04) !== null, true);
+  assert.equal(cardAmountGap(100, 110), null);
+  return "5 مطابقة بالضريبة وواحدة بفرق حقيقي";
 });
 
 /* ── التقرير ──────────────────────────────────────────────────── */
