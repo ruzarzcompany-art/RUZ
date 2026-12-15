@@ -146,6 +146,7 @@ export function mountSupplierReview(container, { getBranchId = () => "", compact
       ]),
     );
     if (r.notes) box.append(node("p", { class: "hint", text: `ملاحظة المستلِم: ${r.notes}` }));
+    if (!r.reviewedBy && r.status === "approved" && r.reviewNote) box.append(node("p", { class: "hint", text: r.reviewNote }));
     if (r.reviewedBy) box.append(node("p", { class: "hint", text: `${r.status === "rejected" ? "رفضه" : "اعتمده"}: ${r.reviewedBy}${r.reviewNote ? ` — ${r.reviewNote}` : ""}` }));
 
     const photoSlot = node("div", { hidden: true });
