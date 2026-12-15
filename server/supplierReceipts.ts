@@ -5,10 +5,11 @@
  *      سطر بصنف من مخزون «سِجل»، فتُحفظ «مسوّدة» بالأصناف جاهزة.
  *   2. المستلِم يعدّ البضاعة ويؤكّد كل بند (ويصحّح الواصل فعلاً إن اختلف)
  *      ← `submitReceipt` فتصير «بانتظار المشرف» ويصله تنبيه.
- *   3. المشرف يعتمد أو يرفض ← `reviewReceipt`.
- *   4. المعتمد يبقى «بانتظار رفع المحاسب» حتى تصل فاتورة الشراء من فوديكس
- *      بالرقم نفسه ← `linkReceipts` يربطهما ويؤكّد استلام فوديكس بالكميات التي
- *      عدّها المستلِم، فلا يُطلب منه التأكيد مرة ثانية.
+ *   3. ما إن تصل فاتورة الشراء من فوديكس بالرقم نفسه ← `linkReceipts` يطابقهما:
+ *      إن تطابقا تماماً اعتُمد الاستلام آلياً وأُكّد استلام فوديكس بلا تدخّل،
+ *      وإن وُجد خلل في الإدخال بقي معلّقاً ووصل الخلل لمدير المطعم.
+ *   4. المشرف يعتمد أو يرفض يدوياً ما بقي معلّقاً ← `reviewReceipt`، والمعتمد
+ *      يدوياً يبقى «بانتظار رفع المحاسب» حتى تصل فاتورته من فوديكس فيُربط بها.
  *
  * لا يُنشئ هذا الملف حركة مخزون: رصيد «سِجل» يأتي من مستندات فوديكس وحدها،
  * وإدخال الفاتورة المصوَّرة هنا أيضاً كان سيحسبها مرتين عند رفع المحاسب.
@@ -17,7 +18,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { and, desc, eq, gte, inArray, isNull, lte, ne, sql } from "drizzle-orm";
 import { getDb } from "../db/index.js";
-import { branches, employees, foodicsStockDocs, inventoryItems, supplierReceipts } from "../db/schema.js";
+import { branches, employees, foodicsStockDocs, inventoryItems, supplierReceipts, surveillanceAlerts } from "../db/schema.js";
 import { businessDateNow } from "./dayClose.js";
 import { confirmStockDoc } from "./foodicsInventory.js";
 import { createAlert } from "./routes/surveillance.js";
@@ -372,6 +373,17 @@ export async function submitReceipt(input: SubmitInput) {
     .returning();
   if (!saved) return { error: "أُرسل هذا الاستلام مسبقاً", status: 409 };
 
+  // فاتورة رفعها المحاسب في فوديكس قبل الاستلام: تُطابَق فوراً — المطابق يُعتمد آلياً
+  // والخلل يصل مدير المطعم، فلا حاجة لتنبيه «بانتظار الاعتماد» في الحالتين
+  await linkReceipts(saved.branchId).catch((error) => console.error("[supplier-receipt] مطابقة فوديكس:", error));
+  const [fresh] = await db.select().from(supplierReceipts).where(eq(supplierReceipts.id, saved.id));
+  if (fresh && fresh.status === "approved") return { receipt: fresh, diffs: diffs.length, autoApproved: true };
+  const [flagged] = await db
+    .select({ id: surveillanceAlerts.id })
+    .from(surveillanceAlerts)
+    .where(and(eq(surveillanceAlerts.branchId, saved.branchId), eq(surveillanceAlerts.sourceRef, `supplier-receipt-match:${saved.id}`)));
+  if (flagged) return { receipt: saved, diffs: diffs.length, autoApproved: false };
+
   const [receiver] = await db.select({ name: employees.fullName }).from(employees).where(eq(employees.id, input.employeeId));
   const diffText = diffs.length
     ? ` فروق عن الفاتورة: ${diffs.map((line) => `${line.itemName || line.name}: الفاتورة ${line.invoiceQty} — الواصل ${line.actualQty}`).join("، ")}.`
@@ -391,7 +403,7 @@ export async function submitReceipt(input: SubmitInput) {
     customerText: true,
   }).catch((error) => console.error("[supplier-receipt] تنبيه المشرف:", error));
 
-  return { receipt: saved, diffs: diffs.length };
+  return { receipt: saved, diffs: diffs.length, autoApproved: false };
 }
 
 /* ── اعتماد المشرف ─────────────────────────────────────────────── */
@@ -427,6 +439,9 @@ export async function reviewReceipt(input: { id: number; reviewerId: number; dec
 
 /* ── الربط مع فاتورة فوديكس بعد رفع المحاسب ─────────────────────── */
 
+/** ملاحظة الاعتماد الآلي حين يطابق الاستلام المصوَّر فاتورة فوديكس. */
+export const AUTO_APPROVE_NOTE = "اعتماد آلي: مطابق لفاتورة فوديكس";
+
 interface DocLine {
   name: string;
   sku: string;
@@ -435,17 +450,68 @@ interface DocLine {
   received: number;
 }
 
+/** مقارنة استلام مصوَّر بمستند الشراء في فوديكس: كل صنف مقابل سطره، والعكس، والإجمالي. */
+export function compareReceiptWithDoc(
+  lines: ReceiptLine[],
+  invoiceTotal: number,
+  docLines: DocLine[],
+  docTotal: number,
+  codes: Map<number, string>,
+) {
+  const used = new Set<DocLine>();
+  /** فروق الكمية بين الواصل فعلاً وما أُدخل في فوديكس */
+  const diffs: Array<{ sku: string; name: string; actual: number }> = [];
+  const diffNotes: string[] = [];
+  /** خلل غير الكمية: صنف ناقص من أحد الطرفين، أو فرق الإجمالي */
+  const issues: string[] = [];
+  for (const line of lines) {
+    const label = line.itemName || line.name;
+    const code = line.itemId ? codes.get(line.itemId) ?? "" : "";
+    const match = docLines.find((d) => !used.has(d) && ((code && d.sku === code) || d.name === line.itemName || d.name === line.name));
+    if (!match) {
+      if (line.actualQty > 0) issues.push(`${label}: استُلم ${line.actualQty} ${line.unit} وليس في فاتورة فوديكس`);
+      continue;
+    }
+    used.add(match);
+    const expected = match.received || match.ordered;
+    if (round3(line.actualQty) === round3(expected)) continue;
+    // الفاتورة بالكرتون وفوديكس بالحبة (4 كرتون × 12 = 48 حبة): مطابق
+    const pack = Number(line.packSize) || 0;
+    if (pack > 1 && round3(line.actualQty * pack) === round3(expected)) continue;
+    diffs.push({ sku: match.sku, name: match.name, actual: line.actualQty });
+    diffNotes.push(`${match.name}: فوديكس ${expected} ${match.unit} — الواصل فعلاً ${line.actualQty}`);
+  }
+  for (const d of docLines) {
+    const quantity = d.received || d.ordered;
+    if (!used.has(d) && quantity > 0) issues.push(`${d.name}: في فوديكس ${quantity} ${d.unit} ولم يُسجَّل في الاستلام`);
+  }
+  // فرق الإجمالي — ما لم يفسّره احتساب ضريبة القيمة المضافة (15٪) في أحد الطرفين
+  if (invoiceTotal > 0 && docTotal > 0) {
+    const ratio = docTotal / invoiceTotal;
+    const near = (target: number) => Math.abs(ratio - target) <= 0.03;
+    if (Math.abs(docTotal - invoiceTotal) > 2 && !near(1) && !near(1.15) && !near(1 / 1.15)) {
+      issues.push(`الإجمالي: الفاتورة المصوَّرة ${invoiceTotal} ريال — فوديكس ${docTotal} ريال`);
+    }
+  }
+  return { diffs, diffNotes, issues, clean: diffs.length === 0 && issues.length === 0 };
+}
+
 /**
- * يربط كل استلام معتمد لم يُربط بعد بمستند الشراء في فوديكس الذي يحمل رقم
- * الفاتورة نفسه، ثم يؤكّد استلام ذلك المستند بالكميات التي عدّها المستلِم
- * (إن كان ما زال بانتظار التأكيد). يُستدعى عند الاعتماد وبعد كل مزامنة.
+ * يطابق كل استلام مصوَّر لم يُربط بعد بمستند الشراء في فوديكس الذي يحمل رقم
+ * الفاتورة نفسه. يُستدعى عند الإرسال والاعتماد وبعد كل مزامنة.
+ *
+ * - استلام بانتظار المشرف وطابق فوديكس تماماً (وبلا فرق عن الفاتورة): يُعتمد آلياً
+ *   ويُؤكَّد استلام فوديكس — لا حاجة لاعتماد يدوي.
+ * - استلام بانتظار المشرف وفيه خلل: يبقى معلّقاً ويصل الخلل لمدير المطعم (مرة واحدة)،
+ *   وإن صحّح المحاسب الإدخال في فوديكس اعتُمد آلياً في المزامنة التالية.
+ * - استلام اعتمده المشرف يدوياً: يُربط ويُؤكَّد بما عدّه المستلِم، والخلل يصل مدير المطعم.
  */
 export async function linkReceipts(branchId: number): Promise<number> {
   const db = getDb();
   const open = await db
     .select()
     .from(supplierReceipts)
-    .where(and(eq(supplierReceipts.branchId, branchId), eq(supplierReceipts.status, "approved"), isNull(supplierReceipts.foodicsDocId), ne(supplierReceipts.invoiceNumber, "")))
+    .where(and(eq(supplierReceipts.branchId, branchId), inArray(supplierReceipts.status, ["approved", "pending"]), isNull(supplierReceipts.foodicsDocId), ne(supplierReceipts.invoiceNumber, "")))
     .orderBy(desc(supplierReceipts.id))
     .limit(60);
   if (!open.length) return 0;
@@ -488,73 +554,77 @@ export async function linkReceipts(branchId: number): Promise<number> {
       .sort((x, y) => Math.abs(x.total - receipt.invoiceTotal) - Math.abs(y.total - receipt.invoiceTotal))[0];
     if (!doc) continue;
     taken.add(doc.id);
-    await db.update(supplierReceipts).set({ foodicsDocId: doc.id, foodicsLinkedAt: new Date() }).where(eq(supplierReceipts.id, receipt.id));
-    linked++;
 
-    // المطابقة الكاملة: كل صنف في الاستلام مقابل سطره في فاتورة فوديكس، والعكس، والإجمالي
     const docLines = JSON.parse(doc.itemsJson || "[]") as DocLine[];
+    const result = compareReceiptWithDoc(parseLines(receipt.linesJson), receipt.invoiceTotal, docLines, doc.total, codes);
     const awaiting = doc.confirmStatus === "awaiting" && Boolean(receipt.receivedByEmployeeId);
-    const used = new Set<DocLine>();
-    const diffs: Array<{ sku: string; name: string; actual: number }> = [];
-    const issues: string[] = [];
-    for (const line of parseLines(receipt.linesJson)) {
-      const label = line.itemName || line.name;
-      const code = line.itemId ? codes.get(line.itemId) ?? "" : "";
-      const match = docLines.find((d) => !used.has(d) && ((code && d.sku === code) || d.name === line.itemName || d.name === line.name));
-      if (!match) {
-        if (line.actualQty > 0) issues.push(`${label}: استُلم ${line.actualQty} ${line.unit} وليس في فاتورة فوديكس`);
-        continue;
-      }
-      used.add(match);
-      const expected = match.received || match.ordered;
-      if (round3(line.actualQty) === round3(expected)) continue;
-      // الفاتورة بالكرتون وفوديكس بالحبة (4 كرتون × 12 = 48 حبة): مطابق
-      const pack = Number(line.packSize) || 0;
-      if (pack > 1 && round3(line.actualQty * pack) === round3(expected)) continue;
-      diffs.push({ sku: match.sku, name: match.name, actual: line.actualQty });
-      // فرق الكمية يبلّغه تأكيد استلام فوديكس نفسه؛ هنا فقط إن كان المستند مؤكَّداً من قبل
-      if (!awaiting) issues.push(`${match.name}: فوديكس ${expected} ${match.unit} — الواصل فعلاً ${line.actualQty}`);
-    }
-    for (const d of docLines) {
-      const quantity = d.received || d.ordered;
-      if (!used.has(d) && quantity > 0) issues.push(`${d.name}: في فوديكس ${quantity} ${d.unit} ولم يُسجَّل في الاستلام`);
-    }
-    // فرق الإجمالي — ما لم يفسّره احتساب ضريبة القيمة المضافة (15٪) في أحد الطرفين
-    if (receipt.invoiceTotal > 0 && doc.total > 0) {
-      const ratio = doc.total / receipt.invoiceTotal;
-      const near = (target: number) => Math.abs(ratio - target) <= 0.03;
-      if (Math.abs(doc.total - receipt.invoiceTotal) > 2 && !near(1) && !near(1.15) && !near(1 / 1.15)) {
-        issues.push(`الإجمالي: الفاتورة المصوَّرة ${receipt.invoiceTotal} ريال — فوديكس ${doc.total} ريال`);
-      }
-    }
-
-    // استلام فوديكس ما زال ينتظر التأكيد: يُؤكَّد بما عدّه المستلِم فعلاً (وفرق الكمية يصل المالك منه)
-    if (awaiting) {
-      await confirmStockDoc({
-        docId: doc.id,
-        employeeId: receipt.receivedByEmployeeId!,
-        branchId,
-        canManage: false,
-        diffs,
-        note: `من استلام المورد المصوَّر رقم ${receipt.id}`,
-      }).catch((error) => console.error("[supplier-receipt] تأكيد استلام فوديكس:", error));
-    }
-
-    if (issues.length) {
-      await createAlert({
+    const docLabel = `فاتورة فوديكس رقم ${doc.reference}${doc.party ? ` (${doc.party})` : ""}${doc.enteredBy ? ` — أدخلها ${doc.enteredBy}` : ""}`;
+    const mismatchAlert = (problems: string[], tail: string) =>
+      createAlert({
         branchId,
         alertType: "receipt_mismatch",
         occurredAt: new Date(),
         location: "المستودع",
         employeeIds: receipt.receivedByEmployeeId ? [receipt.receivedByEmployeeId] : [],
         confidence: "high",
-        details:
-          `مطابقة فاتورة فوديكس رقم ${doc.reference}${doc.party ? ` (${doc.party})` : ""}${doc.enteredBy ? ` — أدخلها ${doc.enteredBy}` : ""} ` +
-          `مع استلام المورد المصوَّر رقم ${receipt.id} (فاتورة ${receipt.invoiceNumber}): ${issues.join("، ")}.`.slice(0, 1500),
+        details: (`مطابقة ${docLabel} مع استلام المورد المصوَّر رقم ${receipt.id} (فاتورة ${receipt.invoiceNumber}): ${problems.join("، ")}.`.slice(0, 1500) + tail).slice(0, 1900),
         source: "auto",
         sourceRef: `supplier-receipt-match:${receipt.id}`,
       }).catch((error) => console.error("[supplier-receipt] تنبيه المطابقة:", error));
+
+    if (receipt.status === "pending") {
+      // خلل في الإدخال (أو فرق بين الواصل والفاتورة): يبقى معلّقاً ويُرسل لمدير المطعم
+      if (!result.clean || receipt.diffCount > 0) {
+        const problems = [...result.diffNotes, ...result.issues];
+        if (!problems.length) problems.push(`الواصل فعلاً يختلف عن الفاتورة المصوَّرة في ${receipt.diffCount} بند`);
+        await mismatchAlert(problems, " الاستلام بانتظار اعتمادك: صحّح الإدخال في فوديكس (يُعتمد آلياً عند التطابق) أو اعتمد/ارفض من المخزون ← «استلام المورد».");
+        continue;
+      }
+      // مطابق تماماً: اعتماد آلي
+      const [approved] = await db
+        .update(supplierReceipts)
+        .set({
+          status: "approved",
+          reviewedAt: new Date(),
+          reviewNote: `${AUTO_APPROVE_NOTE} رقم ${doc.reference}`,
+          foodicsDocId: doc.id,
+          foodicsLinkedAt: new Date(),
+        })
+        .where(and(eq(supplierReceipts.id, receipt.id), eq(supplierReceipts.status, "pending"), isNull(supplierReceipts.foodicsDocId)))
+        .returning({ id: supplierReceipts.id });
+      if (!approved) continue;
+      linked++;
+      await db
+        .update(surveillanceAlerts)
+        .set({ status: "dismissed", reviewNote: "أُغلق آلياً: الاستلام طابق فاتورة فوديكس واعتُمد", reviewedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(surveillanceAlerts.branchId, branchId),
+            inArray(surveillanceAlerts.sourceRef, [`supplier-receipt:${receipt.id}`, `supplier-receipt-match:${receipt.id}`]),
+            inArray(surveillanceAlerts.status, ["open", "needs_review"]),
+          ),
+        )
+        .catch((error) => console.error("[supplier-receipt] إغلاق تنبيه الاعتماد:", error));
+    } else {
+      await db.update(supplierReceipts).set({ foodicsDocId: doc.id, foodicsLinkedAt: new Date() }).where(eq(supplierReceipts.id, receipt.id));
+      linked++;
     }
+
+    // استلام فوديكس ما زال ينتظر التأكيد: يُؤكَّد بما عدّه المستلِم فعلاً (وفرق الكمية يُبلَّغ منه)
+    if (awaiting) {
+      await confirmStockDoc({
+        docId: doc.id,
+        employeeId: receipt.receivedByEmployeeId!,
+        branchId,
+        canManage: false,
+        diffs: result.diffs,
+        note: `من استلام المورد المصوَّر رقم ${receipt.id}`,
+      }).catch((error) => console.error("[supplier-receipt] تأكيد استلام فوديكس:", error));
+    }
+
+    // فرق الكمية يبلّغه تأكيد استلام فوديكس نفسه؛ هنا فقط إن كان المستند مؤكَّداً من قبل
+    const problems = [...(awaiting ? [] : result.diffNotes), ...result.issues];
+    if (problems.length) await mismatchAlert(problems, "");
   }
   return linked;
 }

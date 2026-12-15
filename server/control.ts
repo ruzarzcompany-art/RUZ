@@ -107,7 +107,8 @@ export const ROUTES: Record<string, Route> = {
   staff_meals_over: { first: "owner", escalate: false, anyAge: true },
   waste_gap: { first: "owner", escalate: false, anyAge: true },
   cash_difference: { first: "owner", escalate: false, anyAge: true, also: ["manager"], needsAction: true },
-  receipt_mismatch: { first: "owner", escalate: false, anyAge: true },
+  // خلل إدخال أو فرق في الاستلام → مدير المطعم يعالجه ويكتب إجراءه، ثم المالك إن لم يستلم
+  receipt_mismatch: { first: "manager", escalate: true, anyAge: true, zone: "warehouse", needsAction: true },
   price_change: { first: "owner", escalate: false, anyAge: true },
   waste_over_limit: { first: "owner", escalate: false, anyAge: true },
   waste_not_reviewed: { first: "manager", escalate: true, anyAge: true, zone: "kitchen" },

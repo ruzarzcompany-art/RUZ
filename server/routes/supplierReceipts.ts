@@ -385,7 +385,7 @@ supplierReceiptsRouter.post("/supplier-receipts/:id/submit", receiverAuth, async
     receipt: await viewOf(result.receipt),
     message:
       `تم استلام ${lines.length} صنف${result.diffs ? ` — منها ${result.diffs} بفرق عن الفاتورة` : ""}. ` +
-      "الاستلام الآن معلّق بانتظار اعتماد المشرف.",
+      (result.autoApproved ? "طابق فاتورة فوديكس فاعتُمد آلياً." : "الاستلام الآن معلّق بانتظار اعتماد المشرف."),
   });
 });
 
