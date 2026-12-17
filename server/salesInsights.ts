@@ -175,12 +175,102 @@ export function buildAdvice(a: AdviceInput): Advice[] {
 
 export type ItemDay = { date: string; name: string; sku?: string; quantity: number };
 export type MaterialDay = { date: string; name: string; unit: string; quantity: number; cost: number };
-export type PrepComponent = { name: string; match: string; factor: number };
+/**
+ * بند تحضير ثابت يُرسل لمدير المطعم: يجمع أصنافاً مبيعة بنصيب كل منها (ربع شواية = 0.25 حبة)
+ * ومادته في المخزون. `unit` وحدة العدّ (حبة أو صحن)؛ إن كانت «صحن» فالكمية المطلوبة تُعطى
+ * بوحدة مادة المخزون (كيلو التحضير) مع عدد الصحون.
+ */
+export type PrepGroup = { name: string; unit: string; stock: string; products: Array<{ name: string; factor: number }> };
+
+/** البنود كما حدّدها المالك: الدجاج بالحبة من مخزونه، والأرز والإيدامات بكيلو التحضير. */
+export const DEFAULT_GROUPS: PrepGroup[] = [
+  { name: "دجاج شواية", unit: "حبة", stock: "دجاج 1000", products: [{ name: "حبة شواية", factor: 1 }, { name: "نص شواية روز أرز", factor: 0.5 }, { name: "نص شواية", factor: 0.5 }, { name: "ربع شواية", factor: 0.25 }] },
+  { name: "دجاج على الفحم", unit: "حبة", stock: "دجاج 900", products: [{ name: "نص على الفحم", factor: 0.5 }] },
+  { name: "رز بخاري", unit: "صحن", stock: "بخارى تحضير", products: [{ name: "رز بخارى", factor: 1 }, { name: "رز مكس", factor: 0.5 }] },
+  { name: "بشاوري", unit: "صحن", stock: "بشاورى تحضير", products: [{ name: "بشاوري", factor: 1 }, { name: "رز مكس", factor: 0.5 }] },
+  { name: "مصقعة", unit: "صحن", stock: "مصقعه تحضير", products: [{ name: "مصقعة", factor: 1 }] },
+  { name: "ملوخية", unit: "صحن", stock: "ملوخيه تحضير", products: [{ name: "ملوخية", factor: 1 }] },
+  { name: "خضار مشكل", unit: "صحن", stock: "خضار مشكل تحضير", products: [{ name: "خضار مشكل", factor: 1 }] },
+];
 /** يعيد الاسم العربي للصنف المبيع (من قائمة منتجات فوديكس) أو الاسم نفسه إن لم يُعرف. */
 export type Rename = (sku: string, name: string) => string;
 
 const mean = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : null);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const median = (values: number[]) => {
+  if (!values.length) return 0;
+  const v = [...values].sort((a, b) => a - b);
+  return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
+};
+
+/** عدد أسابيع اليوم نفسه التي يُبنى عليها التوقّع (13 أسبوعاً ≈ 3 أشهر). */
+export const SAME_WEEKDAYS = 13;
+type At = (date: string) => number;
+
+/** زخم آخر أسبوع: مبيعات آخر 7 أيام مقابل متوسط آخر 28 يوماً، محصوراً ±10٪. */
+export function momentumOf(open: string[], salesOf: At) {
+  if (open.length < 21) return 1;
+  const recent = mean(open.slice(-7).map(salesOf)) ?? 0;
+  const base = mean(open.slice(-28).map(salesOf)) ?? 0;
+  return base > 0 && recent > 0 ? clamp(recent / base, 0.9, 1.1) : 1;
+}
+
+/**
+ * التوقّع الخام ليوم من أيام الأسبوع: متوسط اليوم نفسه في آخر 13 أسبوعاً، الأحدث أثقل وزناً
+ * (كل أسبوع أقدم ×0.8)، بعد حصر القيم الشاذة (عيد، مطر) بين نصف الوسيط و1.6 منه، ثم × الزخم.
+ * `open` أيام العمل المكتملة قبل اليوم المطلوب مرتبة تصاعدياً.
+ */
+export function rawForecast(at: At, open: string[], salesOf: At, weekday: number) {
+  const values = open.filter((d) => weekdayOf(d) === weekday).slice(-SAME_WEEKDAYS).map(at);
+  let base: number;
+  if (values.length < 2) base = mean(open.slice(-30).map(at)) ?? 0;
+  else {
+    const mid = median(values);
+    let total = 0;
+    let weights = 0;
+    values.forEach((v, i) => {
+      const w = 0.8 ** (values.length - 1 - i);
+      total += (mid > 0 ? clamp(v, mid * 0.5, mid * 1.6) : v) * w;
+      weights += w;
+    });
+    base = total / weights;
+  }
+  return base * momentumOf(open, salesOf);
+}
+
+/**
+ * التوقّع المصحَّح: يعيد توقّع كل يوم من آخر 14 يوماً بما كان معروفاً قبله ويقارنه بما بيع
+ * فعلاً؛ وسيط (الفعلي ÷ المتوقع) يصحّح التوقّع القادم (±10٪). فكل يوم جديد يدخل المقارنة
+ * ويعدّل الحساب. `errorPct` متوسط خطأ التوقّع الخام في تلك الأيام.
+ */
+export function forecastSeries(at: At, open: string[], salesOf: At, target: string) {
+  const weekday = weekdayOf(target);
+  const raw = rawForecast(at, open, salesOf, weekday);
+  const ratios: number[] = [];
+  const errors: number[] = [];
+  for (const d of open.slice(-14)) {
+    const prior = open.filter((x) => x < d);
+    if (prior.length < 21) continue;
+    const f = rawForecast(at, prior, salesOf, weekdayOf(d));
+    const actual = at(d);
+    if (f > 0 && actual > 0) {
+      ratios.push(actual / f);
+      errors.push(Math.abs(actual - f) / actual);
+    }
+  }
+  const correction = ratios.length >= 7 ? clamp(median(ratios), 0.9, 1.1) : 1;
+  const same = open.filter((d) => weekdayOf(d) === weekday).slice(-SAME_WEEKDAYS);
+  const lastSame = same[same.length - 1] ?? null;
+  return {
+    value: raw * correction,
+    correctionPct: Math.round((correction - 1) * 100),
+    errorPct: errors.length >= 7 ? Math.round((mean(errors) ?? 0) * 100) : null,
+    lastSame: lastSame ? { date: lastSame, value: at(lastSame) } : null,
+    avg4: mean(same.slice(-4).map(at)),
+    avgAll: mean(same.map(at)),
+    weeks: same.length,
+  };
+}
 const COUNTED_UNIT = /حب|قطع|عدد|علب|piece|pcs?\b|unit/i;
 
 /** كمية المادة مقرَّبة للأعلى بما يناسب وحدتها: الحبة عدداً صحيحاً، والكيلو بنصف أو عُشر. */
@@ -198,7 +288,8 @@ export function buildPrepPlan(input: {
   items: ItemDay[];
   itemHours: Array<{ name: string; sku?: string; hour: number; quantity: number }>;
   daySales: DayStat[];
-  components: PrepComponent[];
+  /** البنود الثابتة التي تُرسل لمدير المطعم */
+  groups?: PrepGroup[];
   /** استهلاك المواد الخام يومياً حسب وصفات فوديكس */
   materials?: MaterialDay[];
   rename?: Rename;
@@ -224,27 +315,15 @@ export function buildPrepPlan(input: {
   const windows = (dates: string[]) => ({ yesterday: dates[dates.length - 1] ?? null, last7: dates.slice(-7), last30: dates.slice(-30), sameWeekday: dates.filter((d) => weekdayOf(d) === weekday).slice(-4) });
   const w = windows(open);
 
-  // زخم الأسبوع: مبيعات آخر 7 أيام مقابل متوسط آخر 28 يوماً (كل منهما يحوي أيام الأسبوع كلها
-  // فلا يتأثر بقوة يوم بعينه)، محصوراً بين −15٪ و+15٪ حتى لا يقلب أسبوع شاذ الخطة.
   const salesAt = new Map(input.daySales.map((d) => [d.date, d]));
-  const momentum = (() => {
-    if (open.length < 21) return 1;
-    const recent = mean(open.slice(-7).map((d) => salesAt.get(d)?.sales ?? 0)) ?? 0;
-    const base = mean(open.slice(-28).map((d) => salesAt.get(d)?.sales ?? 0)) ?? 0;
-    return base > 0 && recent > 0 ? clamp(recent / base, 0.85, 1.15) : 1;
-  })();
+  const salesOf: At = (d) => salesAt.get(d)?.sales ?? 0;
+  const momentum = momentumOf(open, salesOf);
 
-  /**
-   * التوقّع = متوسط اليوم نفسه من الأسبوع (آخر 4) × زخم الأسبوع. الجمعة تُقاس بالجمعات لا
-   * بمتوسط أيام الأسبوع كلها. بلا يومين سابقين من اليوم نفسه يُستعمل متوسط 30 يوماً.
-   */
-  const forecastOf = (at: (date: string) => number, win = w) => {
+  /** متوسطات العرض + التوقّع المصحَّح (اليوم نفسه في 13 أسبوعاً × الزخم × تصحيح الأخطاء السابقة). */
+  const forecastOf = (at: At, win = w) => {
     const avg = (dates: string[]) => mean(dates.map(at));
-    const same = avg(win.sameWeekday);
-    const avg7 = avg(win.last7);
-    const avg30 = avg(win.last30);
-    const base = same !== null && win.sameWeekday.length >= 2 ? same : (avg30 ?? avg7 ?? 0);
-    return { value: base * momentum, sameWeekday: same, avg7, avg30 };
+    const f = forecastSeries(at, open, salesOf, target);
+    return { ...f, sameWeekday: avg(win.sameWeekday), avg7: avg(win.last7), avg30: avg(win.last30) };
   };
 
   // الأصناف تُجمع بالاسم العربي: الفواتير القديمة والجديدة للصنف نفسه سطر واحد.
@@ -336,25 +415,44 @@ export function buildPrepPlan(input: {
     .filter((m) => m.prepare > 0)
     .sort((a, b) => b.dailyCost - a.dailyCost || b.forecast - a.forecast);
 
-  // مكوّنات يدوية (اختيارية): مجموع (توقّع الصنف × نصيبه من المكوّن)
-  const totals = new Map<string, { name: string; forecast: number; sources: string[] }>();
-  for (const item of items) {
-    for (const c of input.components) {
-      if (!c.match || !(c.factor > 0) || !item.aliases.some((a) => norm(a).includes(norm(c.match)))) continue;
-      const t = totals.get(c.name) ?? { name: c.name, forecast: 0, sources: [] };
-      t.forecast += item.forecast * c.factor;
-      t.sources.push(`${item.name} × ${c.factor}`);
-      totals.set(c.name, t);
-    }
-  }
-  const components = [...totals.values()].map((t) => ({ name: t.name, forecast: round1(t.forecast), prepare: Math.ceil(t.forecast * (1 + buffer) - 1e-9), sources: t.sources }));
+  // البنود الثابتة: سلسلة البند اليومية = مجموع (مبيع الصنف × نصيبه)، وتُتوقَّع كأي صنف.
+  const groups = (input.groups ?? []).map((g) => {
+    const parts = g.products.map((p) => ({ ...p, days: [...byItem.entries()].find(([, v]) => [...v.aliases].some((a) => norm(a) === norm(p.name)))?.[1].days ?? null }));
+    const at: At = (d) => parts.reduce((s, p) => s + (p.days?.get(d) ?? 0) * p.factor, 0);
+    const f = forecastSeries(at, open, salesOf, target);
+    const material = materials.find((m) => norm(m.name) === norm(g.stock)) ?? null;
+    const counted = !/صحن|طبق/.test(g.unit);
+    const r2 = (v: number | null) => (v === null ? null : Math.round(v * 100) / 100);
+    // بالحبة: الكمية من مبيعات الأصناف. بالصحن: الكمية بكيلو مادة التحضير (يشمل ما يدخل في الوجبات).
+    const quantity = counted ? f.value : (material?.forecast ?? 0);
+    const unit = counted ? g.unit : (material?.unit ?? "");
+    return {
+      name: g.name,
+      stock: g.stock,
+      unit,
+      forecast: r2(quantity) ?? 0,
+      prepare: roundUpForUnit(quantity, unit || g.unit),
+      limit: roundUpForUnit(quantity * (1 + buffer), unit || g.unit),
+      /** عدد الصحون المتوقع بيعها (للبنود التي كميتها بالكيلو) */
+      plates: counted ? null : Math.round(f.value),
+      countUnit: g.unit,
+      lastSame: f.lastSame ? { date: f.lastSame.date, value: r2(f.lastSame.value) ?? 0 } : null,
+      avg4: r2(f.avg4),
+      avgAll: r2(f.avgAll),
+      weeks: f.weeks,
+      correctionPct: f.correctionPct,
+      errorPct: f.errorPct,
+      parts: parts.filter((p) => p.days).map((p) => p.name),
+      missing: [...parts.filter((p) => !p.days).map((p) => p.name), ...(!counted && !material ? [`مادة المخزون «${g.stock}»`] : [])],
+    };
+  });
 
   return {
     target,
     weekday: WEEKDAYS[weekday],
-    basis: { yesterday: w.yesterday, days7: w.last7.length, sameWeekdays: w.sameWeekday, days30: w.last30.length, lastMonthDate: open.includes(lastMonthDate) ? lastMonthDate : null, buffer, momentumPct: Math.round((momentum - 1) * 100), materialDays: mw.last7.length },
+    basis: { yesterday: w.yesterday, days7: w.last7.length, sameWeekdays: w.sameWeekday, days30: w.last30.length, days: open.length, lastMonthDate: open.includes(lastMonthDate) ? lastMonthDate : null, buffer, momentumPct: Math.round((momentum - 1) * 100), materialDays: mw.last7.length },
     expected: { sales: round2(sales.value), orders: Math.round(orders.value), sameWeekdaySales: sales.sameWeekday === null ? null : round2(sales.sameWeekday), avg7Sales: sales.avg7 === null ? null : round2(sales.avg7), avg30Sales: sales.avg30 === null ? null : round2(sales.avg30) },
-    components,
+    groups,
     materials,
     items,
   };
@@ -444,65 +542,81 @@ export async function productRename(): Promise<Rename> {
   }
 }
 
-export async function prepComponents(branchId: number): Promise<PrepComponent[]> {
-  const [row] = await getDb().select({ raw: financeSettings.prepComponents }).from(financeSettings).where(eq(financeSettings.branchId, branchId));
+/** يقرأ بنود التحضير المحفوظة للفرع؛ بلا إعداد محفوظ تُستعمل البنود الافتراضية. */
+export function parseGroups(raw: string | null | undefined): PrepGroup[] {
   try {
-    const list = JSON.parse(row?.raw ?? "[]");
+    const list = JSON.parse(raw ?? "[]");
     if (!Array.isArray(list)) return [];
-    return list.map((x) => ({ name: String(x?.name ?? "").trim(), match: String(x?.match ?? "").trim(), factor: Number(x?.factor) || 0 })).filter((x) => x.name && x.match && x.factor > 0);
+    return list
+      .filter((x) => Array.isArray(x?.products))
+      .map((x) => ({
+        name: String(x.name ?? "").trim(),
+        unit: String(x.unit ?? "").trim() || "حبة",
+        stock: String(x.stock ?? "").trim(),
+        products: (x.products as Array<Record<string, unknown>>).map((p) => ({ name: String(p?.name ?? "").trim(), factor: Number(p?.factor) || 0 })).filter((p) => p.name && p.factor > 0),
+      }))
+      .filter((g) => g.name && g.products.length);
   } catch {
     return [];
   }
 }
 
-export async function setPrepComponents(branchId: number, items: PrepComponent[]) {
-  const raw = JSON.stringify(items);
+export async function prepGroups(branchId: number): Promise<{ groups: PrepGroup[]; saved: boolean }> {
+  const [row] = await getDb().select({ raw: financeSettings.prepComponents }).from(financeSettings).where(eq(financeSettings.branchId, branchId));
+  const saved = parseGroups(row?.raw);
+  return saved.length ? { groups: saved, saved: true } : { groups: DEFAULT_GROUPS, saved: false };
+}
+
+export async function setPrepGroups(branchId: number, groups: PrepGroup[]) {
+  const raw = JSON.stringify(groups);
   await getDb()
     .insert(financeSettings)
     .values({ branchId, prepComponents: raw })
     .onConflictDoUpdate({ target: financeSettings.branchId, set: { prepComponents: raw, updatedAt: new Date() } });
 }
 
-/** خطة تحضير يوم بعينه من آخر 60 يوماً مكتملاً قبله (اليوم الجاري `today` لا يدخل). */
+/** أيام السجل التي تُقرأ: 13 أسبوعاً لليوم نفسه + أسبوعان لاختبار التوقّع على ما سبق. */
+const HISTORY_DAYS = 112;
+
+/** خطة تحضير يوم بعينه من آخر 16 أسبوعاً مكتملاً قبله (اليوم الجاري `today` لا يدخل). */
 export async function prepPlan(branchId: number, target: string, timeZone: string, today?: string) {
-  const from = addDays(target, -62);
+  const from = addDays(target, -HISTORY_DAYS);
   const to = addDays(target, -1);
-  const [items, daySales, hours, saved, materials, rename] = await Promise.all([dailyItems(branchId, from, to), dailySales(branchId, from, to), itemHours(branchId, addDays(target, -30), to, timeZone), prepComponents(branchId), dailyMaterials(branchId, from, to), productRename()]);
-  const plan = buildPrepPlan({ target, today, openDates: daySales.map((d) => d.date), items, itemHours: hours, daySales, components: saved, materials, rename });
-  return { ...plan, savedComponents: saved, usingDefaults: !saved.length, itemNames: [...new Set(items.flatMap((i) => [rename(i.sku ?? "", i.name), i.name]))].sort((a, b) => a.localeCompare(b, "ar")) };
+  const [items, daySales, hours, config, materials, rename] = await Promise.all([dailyItems(branchId, from, to), dailySales(branchId, from, to), itemHours(branchId, addDays(target, -30), to, timeZone), prepGroups(branchId), dailyMaterials(branchId, addDays(target, -21), to), productRename()]);
+  const plan = buildPrepPlan({ target, today, openDates: daySales.map((d) => d.date), items, itemHours: hours, daySales, groups: config.groups, materials, rename });
+  return { ...plan, groupConfig: config.groups, groupsSaved: config.saved, itemNames: [...new Set(items.flatMap((i) => [rename(i.sku ?? "", i.name), i.name]))].sort((a, b) => a.localeCompare(b, "ar")), materialNames: [...new Set(materials.map((m) => m.name))].sort((a, b) => a.localeCompare(b, "ar")) };
 }
 
-/** نص الخطة لواتساب، مقسّماً رسائل لا تتجاوز حد الرسالة الواحدة. */
-export function prepPlanMessages(plan: ReturnType<typeof buildPrepPlan>, branchName: string, limit = 3200): string[] {
+export type PrepPlan = ReturnType<typeof buildPrepPlan>;
+const qty = (v: number) => v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+
+/** نص الخطة لمدير المطعم: البنود الثابتة فقط، كل بند بكميته وحدّه الأعلى وأساس حسابه. */
+export function prepPlanMessages(plan: PrepPlan, branchName: string, limit = 3200): string[] {
   const n = (v: number) => Math.round(v).toLocaleString("en-US");
   const head = [`*خطة تحضير يوم ${plan.weekday} ${plan.target}*`, branchName ? `الفرع: ${branchName}` : "", `المبيعات المتوقعة: ${n(plan.expected.sales)} ريال (${n(plan.expected.orders)} طلباً تقريباً)`].filter(Boolean);
-  const lines: string[] = [];
-  const qty = (v: number) => v.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  if (plan.materials.length) {
-    lines.push("", "*المواد المطلوبة (حسب وصفات فوديكس)*");
-    for (const m of plan.materials.slice(0, 12)) lines.push(`• ${m.name}: *${qty(m.prepare)}* ${m.unit}`);
+  const blocks: string[] = [];
+  for (const g of plan.groups) {
+    if (!(g.prepare > 0)) continue;
+    const lines = [`*${g.name}*${g.stock ? ` (${g.stock})` : ""}`, `حضّر: *${qty(g.prepare)} ${g.unit}*${g.plates !== null ? ` ≈ ${n(g.plates)} ${g.countUnit}` : ""} — الحد الأعلى ${qty(g.limit)}`];
+    if (g.lastSame) {
+      const basis = [`يوم ${plan.weekday} الماضي (${g.lastSame.date.slice(5)}) بعنا ${qty(g.lastSame.value)} ${g.countUnit}`];
+      if (g.avg4 !== null) basis.push(`متوسط آخر ${Math.min(4, g.weeks)} ${qty(g.avg4)}`);
+      if (g.avgAll !== null && g.weeks > 4) basis.push(`متوسط ${g.weeks} أسبوعاً ${qty(g.avgAll)}`);
+      lines.push(basis.join(" · "));
+    }
+    blocks.push(lines.join("\n"));
   }
-  if (plan.components.length) {
-    lines.push("", "*المكوّنات الرئيسية*");
-    for (const c of plan.components) lines.push(`• ${c.name}: *${n(c.prepare)}*`);
-  }
-  lines.push("", "*حضّر لكل صنف*");
-  plan.items.forEach((i, k) => {
-    const trend = i.trend === "up" ? ` ▲ يزيد ${Math.abs(i.trendPct)}٪` : i.trend === "down" ? ` ▼ ينقص ${Math.abs(i.trendPct)}٪` : "";
-    const peak = i.peakHours.length ? ` — الذروة ${i.peakHours.join(" و")}` : "";
-    lines.push(`${k + 1}) ${i.name}: *${n(i.prepare)}*${trend}${peak}`);
-  });
-  if (!plan.items.length) lines.push("لا مبيعات أصناف محفوظة قبل هذا اليوم.");
-  lines.push("", `الكمية = متوسط ${plan.weekday} في آخر ${plan.basis.sameWeekdays.length} أسابيع + هامش ${Math.round(plan.basis.buffer * 100)}٪. اكتب المحضَّر فعلاً والمتبقي آخر اليوم.`);
+  if (!blocks.length) blocks.push("لا مبيعات محفوظة للبنود قبل هذا اليوم.");
+  blocks.push(`الكمية مبنية على مبيعات ${plan.weekday} في آخر ${SAME_WEEKDAYS} أسبوعاً (الأحدث أثقل وزناً) وحركة آخر أسبوع. الحد الأعلى = الكمية + ${Math.round(plan.basis.buffer * 100)}٪: ما يُحضَّر فوقه ولا يُباع يُسجَّل زيادة تحضير في تقرير اليوم.`);
 
   const messages: string[] = [];
   let current = head.join("\n");
-  for (const line of lines) {
-    if (current.length + line.length + 1 > limit) {
+  for (const block of blocks) {
+    if (current.length + block.length + 2 > limit) {
       messages.push(current);
       current = `*تابع خطة تحضير ${plan.target}*`;
     }
-    current += `\n${line}`;
+    current += `\n\n${block}`;
   }
   messages.push(current);
   return messages;

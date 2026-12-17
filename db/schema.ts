@@ -2585,10 +2585,42 @@ export const financeSettings = pgTable("finance_settings", {
   vatExemptSuppliers: text("vat_exempt_suppliers").notNull().default("[]"),
   /** بنود التقرير الشهري الدورية (إيجار، رخص عمل…): مصفوفة JSON {name, monthly, keywords} */
   reportAccruals: text("report_accruals").notNull().default("[]"),
-  /** مكوّنات خطة التحضير: مصفوفة JSON {name, match, factor} — كم يستهلك الصنف المباع من المكوّن (ربع دجاج = 0.25 حبة) */
+  /** بنود خطة التحضير: مصفوفة JSON {name, unit, stock, products:[{name, factor}]} — ربع شواية = 0.25 حبة من «دجاج 1000» */
   prepComponents: text("prep_components").notNull().default("[]"),
+  /** إرسال خطة الغد آلياً لمدير المطعم واتساب، وتقرير التحضير للمالك */
+  prepAuto: boolean("prep_auto").notNull().default(true),
+  /** وقت إرسال خطة الغد لمدير المطعم (HH:MM بتوقيت الفرع) */
+  prepSendTime: text("prep_send_time").notNull().default("21:00"),
+  /** آخر يوم أُرسلت خطته آلياً (تاريخ يوم التحضير) — يمنع التكرار */
+  prepLastSent: text("prep_last_sent").notNull().default(""),
+  /** وقت إرسال تقرير تحضير أمس للمالك (HH:MM) — صباحاً بعد اكتمال اليوم واستهلاكه */
+  prepReportTime: text("prep_report_time").notNull().default("09:00"),
+  prepLastReport: text("prep_last_report").notNull().default(""),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+/**
+ * prep_plans — نسخة خطة التحضير كما أُرسلت لمدير المطعم ليوم بعينه: الكمية والحد الأعلى لكل
+ * بند. تقرير نهاية اليوم يقارن بها ما بيع وأُنتج وهُدر فعلاً، فلا تتغيّر بعد إرسالها بتغيّر التوقّع.
+ */
+export const prepPlans = pgTable(
+  "prep_plans",
+  {
+    id: serial().primaryKey(),
+    branchId: integer("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    businessDate: date("business_date").notNull(),
+    /** مصفوفة JSON: {name, stock, unit, forecast, prepare, limit, plates, countUnit} */
+    groupsJson: text("groups_json").notNull().default("[]"),
+    expectedSales: money("expected_sales"),
+    /** أسماء من وصلتهم الخطة واتساب — فارغة = لم تصل أحداً */
+    sentTo: text("sent_to").notNull().default(""),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex("prep_plans_branch_date_idx").on(table.branchId, table.businessDate)],
+);
 
 /* ══ الهدر: تسجيل ← اعتماد ← خصم من المخزون ═══════════════════════
  *

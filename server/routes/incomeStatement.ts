@@ -4,8 +4,9 @@
  *   GET /api/finance/income-statement?month=YYYY-MM   تقرير الشهر مع الشهر السابق
  *   PUT /api/finance/income-statement/accruals        البنود الدورية (إيجار، رخص عمل…)
  *   GET /api/finance/prep-plan?date=YYYY-MM-DD        خطة تحضير يوم (الافتراضي: الغد)
- *   PUT /api/finance/prep-plan/components             مكوّنات التحضير (ربع دجاج = 0.25 حبة…)
+ *   PUT /api/finance/prep-plan/groups                 بنود التحضير (ربع شواية = 0.25 حبة…) وأوقات الإرسال الآلي
  *   POST /api/finance/prep-plan/send                  إرسال الخطة واتساب لمدير المطعم (مستلمو مستوى «مدير المطعم»)
+ *   GET /api/finance/prep-report?date= | ?month=      تقرير التحضير: المرسَل مقابل المباع والمنتَج والهدر
  */
 
 import { Router, type Response } from "express";
@@ -14,11 +15,9 @@ import { clientIp, recordAudit } from "../audit.js";
 import { businessDateNow } from "../dayClose.js";
 import { incomeStatement, setReportAccruals, type Accrual } from "../incomeStatement.js";
 import { PERMISSIONS, requirePermission } from "../rbac.js";
-import { and, eq } from "drizzle-orm";
-import { getDb } from "../../db/index.js";
-import { controlRecipients } from "../../db/schema.js";
-import { sendWhatsapp, whatsappConfig } from "../control.js";
-import { addDays, prepPlan, prepPlanMessages, setPrepComponents, type PrepComponent } from "../salesInsights.js";
+import { whatsappConfig } from "../control.js";
+import { patchPrepSettings, prepReports, prepSettings, recipientsOf, sendPrepPlan, summarizePrepReports } from "../prepReport.js";
+import { addDays, prepPlan, setPrepGroups, type PrepGroup } from "../salesInsights.js";
 import { asDateOnly, asId, asNumber, asString } from "../validate.js";
 import { loadBranch } from "./surveillance.js";
 
@@ -67,39 +66,41 @@ incomeStatementRouter.get("/finance/prep-plan", requireAuth, requirePermission(P
   }
   const today = businessDateNow(branch.timezone);
   const target = asDateOnly(req.query.date) ?? addDays(today, 1);
-  res.json({ ok: true, branchId: branch.id, branchName: branch.name, today, ...(await prepPlan(branch.id, target, branch.timezone, today)) });
+  const [plan, settings] = await Promise.all([prepPlan(branch.id, target, branch.timezone, today), prepSettings(branch.id)]);
+  res.json({ ok: true, branchId: branch.id, branchName: branch.name, today, ...plan, settings: { auto: settings.auto, sendTime: settings.sendTime, reportTime: settings.reportTime } });
 });
 
-incomeStatementRouter.put("/finance/prep-plan/components", requireAuth, requirePermission(PERMISSIONS.settlementsManage), async (req: AuthedRequest, res: Response) => {
+incomeStatementRouter.put("/finance/prep-plan/groups", requireAuth, requirePermission(PERMISSIONS.settlementsManage), async (req: AuthedRequest, res: Response) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const branch = await loadBranch(asId(body.branchId) ?? req.employee?.branchId ?? null);
   if (!branch) {
     res.status(400).json({ ok: false, error: "اختر الفرع" });
     return;
   }
-  const raw = Array.isArray(body.items) ? body.items : [];
-  const items: PrepComponent[] = [];
-  for (const r of raw.slice(0, 80)) {
+  // سطور مسطّحة {group, unit, stock, product, factor}: السطور ذات اسم البند نفسه بند واحد
+  const raw = Array.isArray(body.rows) ? body.rows : [];
+  const groups = new Map<string, PrepGroup>();
+  for (const r of raw.slice(0, 120)) {
     const x = (r ?? {}) as Record<string, unknown>;
-    const name = (asString(x.name, 60) ?? "").trim();
-    const match = (asString(x.match, 100) ?? "").trim();
+    const name = (asString(x.group, 60) ?? "").trim();
+    const product = (asString(x.product, 100) ?? "").trim();
     const factor = asNumber(x.factor) ?? 0;
-    if (name && match && factor > 0) items.push({ name, match, factor: Math.round(factor * 1000) / 1000 });
+    if (!name || !product || !(factor > 0)) continue;
+    const g = groups.get(name) ?? { name, unit: (asString(x.unit, 20) ?? "").trim() || "حبة", stock: (asString(x.stock, 100) ?? "").trim(), products: [] };
+    if (!g.stock) g.stock = (asString(x.stock, 100) ?? "").trim();
+    g.products.push({ name: product, factor: Math.round(factor * 1000) / 1000 });
+    groups.set(name, g);
   }
-  await setPrepComponents(branch.id, items);
-  await recordAudit({ actorEmployeeId: req.employee!.id, action: "finance.prep_components", entityType: "branch", entityId: branch.id, after: { items }, ipAddress: clientIp(req) });
-  res.json({ ok: true, message: `حُفظ ${items.length} سطراً من مكوّنات التحضير.` });
+  const list = [...groups.values()];
+  await setPrepGroups(branch.id, list);
+  const auto = typeof body.auto === "boolean" ? body.auto : undefined;
+  const time = (value: unknown) => (typeof value === "string" && /^([01]?\d|2[0-3]):[0-5]\d$/.test(value.trim()) ? value.trim() : undefined);
+  const sendTime = time(body.sendTime);
+  const reportTime = time(body.reportTime);
+  if (auto !== undefined || sendTime || reportTime) await patchPrepSettings(branch.id, { ...(auto !== undefined ? { prepAuto: auto } : {}), ...(sendTime ? { prepSendTime: sendTime } : {}), ...(reportTime ? { prepReportTime: reportTime } : {}) });
+  await recordAudit({ actorEmployeeId: req.employee!.id, action: "finance.prep_groups", entityType: "branch", entityId: branch.id, after: { groups: list, auto, sendTime, reportTime }, ipAddress: clientIp(req) });
+  res.json({ ok: true, message: list.length ? `حُفظت ${list.length} بنود تحضير.` : "لا بنود محفوظة — تُستعمل البنود الافتراضية." });
 });
-
-/** مستلمو واتساب الفعّالون لمستوى معيّن في الفرع (من «المستلمون والتصعيد»). */
-async function recipientsOf(branchId: number, tier: "manager" | "owner") {
-  const rows = await getDb()
-    .select({ name: controlRecipients.name, phone: controlRecipients.phone })
-    .from(controlRecipients)
-    .where(and(eq(controlRecipients.branchId, branchId), eq(controlRecipients.tier, tier), eq(controlRecipients.isActive, true)));
-  const seen = new Set<string>();
-  return rows.filter((r) => r.phone && !seen.has(r.phone) && seen.add(r.phone));
-}
 
 incomeStatementRouter.get("/finance/prep-plan/recipients", requireAuth, requirePermission(PERMISSIONS.monthlySummaryView), async (req: AuthedRequest, res: Response) => {
   const branch = await loadBranch(asId(req.query.branchId) ?? req.employee?.branchId ?? null);
@@ -118,41 +119,34 @@ incomeStatementRouter.post("/finance/prep-plan/send", requireAuth, requirePermis
     res.status(400).json({ ok: false, error: "اختر الفرع" });
     return;
   }
-  if (!whatsappConfig().configured) {
-    res.status(400).json({ ok: false, error: "واتساب غير مضبوط في البرنامج بعد." });
+  const today = businessDateNow(branch.timezone);
+  const target = asDateOnly(body.date) ?? addDays(today, 1);
+  const sent = await sendPrepPlan(branch, target, today);
+  await recordAudit({ actorEmployeeId: req.employee!.id, action: "finance.prep_plan_send", entityType: "branch", entityId: branch.id, after: { date: target, sentTo: sent.sentTo, failed: sent.failed, messages: sent.messages }, ipAddress: clientIp(req) });
+  if (!sent.ok) {
+    res.status(sent.sentTo.length || sent.failed.length ? 502 : 400).json({ ok: false, error: sent.error });
     return;
   }
-  const managers = await recipientsOf(branch.id, "manager");
-  if (!managers.length) {
-    res.status(400).json({ ok: false, error: "لا يوجد مستلم بمستوى «مدير المطعم» لهذا الفرع — أضفه من «الرقابة والكاميرات» ← «المستلمون والتصعيد»." });
+  res.json({ ok: true, sentTo: sent.sentTo, failed: sent.failed, message: `أُرسلت خطة ${target} واتساب إلى ${sent.sentTo.join("، ")}${sent.failed.length ? ` — وتعذّر: ${sent.failed.join(" · ")}` : ""}.` });
+});
+
+/** تقرير التحضير: يوم (`date`) أو شهر (`month=YYYY-MM`) — المرسَل مقابل المباع والمنتَج والهدر. */
+incomeStatementRouter.get("/finance/prep-report", requireAuth, requirePermission(PERMISSIONS.monthlySummaryView), async (req: AuthedRequest, res: Response) => {
+  const branch = await loadBranch(asId(req.query.branchId) ?? req.employee?.branchId ?? null);
+  if (!branch) {
+    res.status(400).json({ ok: false, error: "اختر الفرع" });
     return;
   }
   const today = businessDateNow(branch.timezone);
-  const target = asDateOnly(body.date) ?? addDays(today, 1);
-  const plan = await prepPlan(branch.id, target, branch.timezone, today);
-  if (!plan.items.length) {
-    res.status(400).json({ ok: false, error: "لا أصناف في الخطة لهذا اليوم — لا شيء يُرسل." });
-    return;
+  const month = String(req.query.month ?? "");
+  let from: string;
+  let to: string;
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    from = `${month}-01`;
+    to = `${month}-${String(new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).getUTCDate()).padStart(2, "0")}`;
+  } else {
+    from = to = asDateOnly(req.query.date) ?? addDays(today, -1);
   }
-  const messages = prepPlanMessages(plan, branch.name);
-  const sentTo: string[] = [];
-  const failed: string[] = [];
-  for (const m of managers) {
-    let ok = true;
-    for (const text of messages) {
-      const result = await sendWhatsapp(m.phone, text);
-      if (!result.ok) {
-        ok = false;
-        failed.push(`${m.name}: ${result.error}`);
-        break;
-      }
-    }
-    if (ok) sentTo.push(m.name);
-  }
-  await recordAudit({ actorEmployeeId: req.employee!.id, action: "finance.prep_plan_send", entityType: "branch", entityId: branch.id, after: { date: target, sentTo, failed, messages: messages.length }, ipAddress: clientIp(req) });
-  if (!sentTo.length) {
-    res.status(502).json({ ok: false, error: `تعذّر الإرسال: ${failed.join(" · ")}`.slice(0, 400) });
-    return;
-  }
-  res.json({ ok: true, sentTo, failed, message: `أُرسلت خطة ${target} واتساب إلى ${sentTo.join("، ")}${failed.length ? ` — وتعذّر: ${failed.join(" · ")}` : ""}.` });
+  const days = await prepReports(branch, from, to, today);
+  res.json({ ok: true, branchName: branch.name, today, from, to, month: from === to ? null : month, days, summary: summarizePrepReports(days) });
 });
