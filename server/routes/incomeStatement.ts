@@ -67,7 +67,7 @@ incomeStatementRouter.get("/finance/prep-plan", requireAuth, requirePermission(P
   }
   const today = businessDateNow(branch.timezone);
   const target = asDateOnly(req.query.date) ?? addDays(today, 1);
-  res.json({ ok: true, branchId: branch.id, branchName: branch.name, today, ...(await prepPlan(branch.id, target, branch.timezone)) });
+  res.json({ ok: true, branchId: branch.id, branchName: branch.name, today, ...(await prepPlan(branch.id, target, branch.timezone, today)) });
 });
 
 incomeStatementRouter.put("/finance/prep-plan/components", requireAuth, requirePermission(PERMISSIONS.settlementsManage), async (req: AuthedRequest, res: Response) => {
@@ -127,8 +127,9 @@ incomeStatementRouter.post("/finance/prep-plan/send", requireAuth, requirePermis
     res.status(400).json({ ok: false, error: "لا يوجد مستلم بمستوى «مدير المطعم» لهذا الفرع — أضفه من «الرقابة والكاميرات» ← «المستلمون والتصعيد»." });
     return;
   }
-  const target = asDateOnly(body.date) ?? addDays(businessDateNow(branch.timezone), 1);
-  const plan = await prepPlan(branch.id, target, branch.timezone);
+  const today = businessDateNow(branch.timezone);
+  const target = asDateOnly(body.date) ?? addDays(today, 1);
+  const plan = await prepPlan(branch.id, target, branch.timezone, today);
   if (!plan.items.length) {
     res.status(400).json({ ok: false, error: "لا أصناف في الخطة لهذا اليوم — لا شيء يُرسل." });
     return;
