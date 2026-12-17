@@ -1,5 +1,6 @@
 import type { Config } from "@netlify/functions";
 import { runControlTick } from "../../server/control.js";
+import { runPrepTick } from "../../server/prepReport.js";
 import { shouldRunScheduled } from "../../server/quiet.js";
 import { holdAwakeIfPending, refreshQuietConfig, syncIfDirty } from "../../server/quietSync.js";
 
@@ -21,6 +22,13 @@ export default async (): Promise<void> => {
     }
   } catch (error) {
     console.error("[control] فشل النبض الدوري:", error);
+  }
+  // خطة تحضير الغد لمدير المطعم مساءً، وتقرير تحضير أمس للمالك صباحاً
+  try {
+    const prep = await runPrepTick();
+    if (prep.plans || prep.reports) console.log(`[prep] خطط ${prep.plans}، تقارير ${prep.reports}`);
+  } catch (error) {
+    console.error("[prep] فشل نبض خطة التحضير:", error);
   }
   // بعد النبض: تحديث نسخة الإعدادات للنوم الليلي، والبقاء مستيقظاً إن بقي تصعيد
   await refreshQuietConfig();
