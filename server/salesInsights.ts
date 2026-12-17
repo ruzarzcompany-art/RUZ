@@ -178,7 +178,8 @@ export type MaterialDay = { date: string; name: string; unit: string; quantity: 
 /**
  * بند تحضير ثابت يُرسل لمدير المطعم: يجمع أصنافاً مبيعة بنصيب كل منها (ربع شواية = 0.25 حبة)
  * ومادته في المخزون. `unit` وحدة العدّ (حبة أو صحن)؛ إن كانت «صحن» فالكمية المطلوبة تُعطى
- * بوحدة مادة المخزون (كيلو التحضير) مع عدد الصحون.
+ * بوحدة مادة المخزون (كيلو التحضير) مع عدد الصحون. بند بلا أصناف يُحسب من استهلاك مادته
+ * في فوديكس مباشرة (أفخاذ الدجاج بالحبة: وصفة الصحن تخصم 3 قطع).
  */
 export type PrepGroup = { name: string; unit: string; stock: string; products: Array<{ name: string; factor: number }> };
 
@@ -186,6 +187,8 @@ export type PrepGroup = { name: string; unit: string; stock: string; products: A
 export const DEFAULT_GROUPS: PrepGroup[] = [
   { name: "دجاج شواية", unit: "حبة", stock: "دجاج 1000", products: [{ name: "حبة شواية", factor: 1 }, { name: "نص شواية روز أرز", factor: 0.5 }, { name: "نص شواية", factor: 0.5 }, { name: "ربع شواية", factor: 0.25 }] },
   { name: "دجاج على الفحم", unit: "حبة", stock: "دجاج 900", products: [{ name: "نص على الفحم", factor: 0.5 }] },
+  // بلا أصناف: الكمية من استهلاك المادة نفسها في فوديكس (الصحن المباع فيه 3 قطع حسب وصفته)
+  { name: "أفخاذ دجاج", unit: "حبة", stock: "افخاذ دجاج 900", products: [] },
   { name: "رز بخاري", unit: "صحن", stock: "بخارى تحضير", products: [{ name: "رز بخارى", factor: 1 }, { name: "رز مكس", factor: 0.5 }] },
   { name: "بشاوري", unit: "صحن", stock: "بشاورى تحضير", products: [{ name: "بشاوري", factor: 1 }, { name: "رز مكس", factor: 0.5 }] },
   { name: "مصقعة", unit: "صحن", stock: "مصقعه تحضير", products: [{ name: "مصقعة", factor: 1 }] },
@@ -421,9 +424,11 @@ export function buildPrepPlan(input: {
     const at: At = (d) => parts.reduce((s, p) => s + (p.days?.get(d) ?? 0) * p.factor, 0);
     const f = forecastSeries(at, open, salesOf, target);
     const material = materials.find((m) => norm(m.name) === norm(g.stock)) ?? null;
-    const counted = !/صحن|طبق/.test(g.unit);
+    const plated = /صحن|طبق/.test(g.unit);
+    // من المخزون: بنود الصحن (كيلو التحضير) والبنود التي لم تُحدَّد لها أصناف
+    const counted = !plated && g.products.length > 0;
     const r2 = (v: number | null) => (v === null ? null : Math.round(v * 100) / 100);
-    // بالحبة: الكمية من مبيعات الأصناف. بالصحن: الكمية بكيلو مادة التحضير (يشمل ما يدخل في الوجبات).
+    // بالحبة: الكمية من مبيعات الأصناف. من المخزون: استهلاك المادة حسب الوصفات (يشمل ما يدخل في الوجبات).
     const quantity = counted ? f.value : (material?.forecast ?? 0);
     const unit = counted ? g.unit : (material?.unit ?? "");
     return {
@@ -434,9 +439,11 @@ export function buildPrepPlan(input: {
       prepare: roundUpForUnit(quantity, unit || g.unit),
       limit: roundUpForUnit(quantity * (1 + buffer), unit || g.unit),
       /** عدد الصحون المتوقع بيعها (للبنود التي كميتها بالكيلو) */
-      plates: counted ? null : Math.round(f.value),
+      plates: plated ? Math.round(f.value) : null,
       countUnit: g.unit,
-      lastSame: f.lastSame ? { date: f.lastSame.date, value: r2(f.lastSame.value) ?? 0 } : null,
+      /** أساس البنود المحسوبة من المخزون: استهلاك المادة في آخر يوم ومتوسط آخر 7 أيام */
+      stockBasis: !counted && material ? { yesterday: material.yesterday, avg7: material.avg7 } : null,
+      lastSame: g.products.length && f.lastSame ? { date: f.lastSame.date, value: r2(f.lastSame.value) ?? 0 } : null,
       avg4: r2(f.avg4),
       avgAll: r2(f.avgAll),
       weeks: f.weeks,
@@ -555,7 +562,7 @@ export function parseGroups(raw: string | null | undefined): PrepGroup[] {
         stock: String(x.stock ?? "").trim(),
         products: (x.products as Array<Record<string, unknown>>).map((p) => ({ name: String(p?.name ?? "").trim(), factor: Number(p?.factor) || 0 })).filter((p) => p.name && p.factor > 0),
       }))
-      .filter((g) => g.name && g.products.length);
+      .filter((g) => g.name && (g.products.length || g.stock));
   } catch {
     return [];
   }
@@ -603,11 +610,13 @@ export function prepPlanMessages(plan: PrepPlan, branchName: string, limit = 320
       if (g.avg4 !== null) basis.push(`متوسط آخر ${Math.min(4, g.weeks)} ${qty(g.avg4)}`);
       if (g.avgAll !== null && g.weeks > 4) basis.push(`متوسط ${g.weeks} أسبوعاً ${qty(g.avgAll)}`);
       lines.push(basis.join(" · "));
+    } else if (g.stockBasis) {
+      lines.push([g.stockBasis.yesterday !== null ? `آخر يوم استُهلك ${qty(g.stockBasis.yesterday)} ${g.unit}` : "", g.stockBasis.avg7 !== null ? `متوسط آخر 7 أيام ${qty(g.stockBasis.avg7)}` : ""].filter(Boolean).join(" · "));
     }
     blocks.push(lines.join("\n"));
   }
   if (!blocks.length) blocks.push("لا مبيعات محفوظة للبنود قبل هذا اليوم.");
-  blocks.push(`الكمية مبنية على مبيعات ${plan.weekday} في آخر ${SAME_WEEKDAYS} أسبوعاً (الأحدث أثقل وزناً) وحركة آخر أسبوع. الحد الأعلى = الكمية + ${Math.round(plan.basis.buffer * 100)}٪: ما يُحضَّر فوقه ولا يُباع يُسجَّل زيادة تحضير في تقرير اليوم.`);
+  blocks.push(`الكمية مبنية على مبيعات ${plan.weekday} في آخر ${SAME_WEEKDAYS} أسبوعاً (الأحدث أثقل وزناً) وحركة آخر أسبوع. الحد الأعلى = الكمية + ${Math.round(plan.basis.buffer * 100)}٪: ما يُحضَّر فوقه ولا يُباع يظهر زيادة تحضير في تقرير اليوم ويُسأل عن سببه.`);
 
   const messages: string[] = [];
   let current = head.join("\n");

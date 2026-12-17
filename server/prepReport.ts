@@ -4,7 +4,8 @@
  * كل مساء تُرسل خطة الغد واتساب لمدير المطعم (البنود الثابتة: دجاج شواية، دجاج على الفحم،
  * الأرز والإيدامات) وتُحفظ نسخة مما أُرسل. في الصباح، بعد اكتمال يوم العمل وسحب استهلاكه من
  * فوديكس، يُقارن المرسَل بالفعلي لكل بند: المباع، المنتَج، الهدر. ما حُضّر فوق الحد الأعلى
- * (الكمية + الهامش) ولم يُبع يُحسب «زيادة تحضير» بتكلفتها ويُرسل للمالك.
+ * (الكمية + الهامش) ولم يُبع يظهر «زيادة تحضير» بتكلفتها ويُرسل للمالك — للمراجعة والمساءلة
+ * لا للخصم: قد يكون سببها خارجاً عن مدير المطعم.
  *
  * `buildPrepReport` صِرفة بلا قاعدة بيانات.
  */
@@ -37,7 +38,7 @@ export type PrepReportRow = ReturnType<typeof buildPrepReport>["rows"][number];
  */
 export function buildPrepReport(input: { date: string; groups: PrepGroup[]; sent: SentGroup[] | null; sentTo: string; sold: Map<string, number>; stock: Map<string, StockDay> }) {
   const rows = input.groups.map((g) => {
-    const counted = !/صحن|طبق/.test(g.unit);
+    const counted = !/صحن|طبق/.test(g.unit) && g.products.length > 0;
     const soldCount = g.products.reduce((s, p) => s + (input.sold.get(norm(p.name)) ?? 0) * p.factor, 0);
     const st = input.stock.get(norm(g.stock)) ?? null;
     // بالحبة: المباع من الفواتير بنصيب كل صنف. بالصحن: كيلو المادة المستهلك حسب الوصفات.
@@ -50,7 +51,7 @@ export function buildPrepReport(input: { date: string; groups: PrepGroup[]; sent
     return {
       name: g.name,
       stock: g.stock,
-      unit: sent?.unit || (counted ? g.unit : (st?.unit ?? "")),
+      unit: sent?.unit || (counted ? g.unit : (st?.unit ?? g.unit)),
       countUnit: g.unit,
       sent: sent ? { forecast: sent.forecast, prepare: sent.prepare, limit: sent.limit } : null,
       soldCount: r2(soldCount),
@@ -114,7 +115,7 @@ export function prepReportMessage(report: PrepDayReport, branchName: string): st
     const verdict = r.over === null ? "" : r.over > 0 ? ` ← *زيادة ${qty(r.over)} ${r.unit}*${r.overCost ? ` ≈ ${qty(r.overCost)} ريال` : ""}` : " ← ضمن الحد";
     lines.push(`• *${r.name}* (${r.unit || r.countUnit}): ${parts.join(" · ")}${verdict}`);
   }
-  if (report.planSent) lines.push("", report.overCost > 0 ? `إجمالي زيادة التحضير: *${qty(report.overCost)} ريال*` : "لا زيادة تحضير فوق الحد.");
+  if (report.planSent) lines.push("", report.overCost > 0 ? `إجمالي زيادة التحضير: *${qty(report.overCost)} ريال* — للمراجعة مع مدير المطعم، وقد لا يكون السبب منه.` : "لا زيادة تحضير فوق الحد.");
   if (report.avgErrorPct !== null) lines.push(`متوسط خطأ التوقّع اليوم: ${report.avgErrorPct}٪ (يدخل في تصحيح توقّع الأيام القادمة).`);
   return lines.join("\n");
 }

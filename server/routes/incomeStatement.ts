@@ -85,10 +85,12 @@ incomeStatementRouter.put("/finance/prep-plan/groups", requireAuth, requirePermi
     const name = (asString(x.group, 60) ?? "").trim();
     const product = (asString(x.product, 100) ?? "").trim();
     const factor = asNumber(x.factor) ?? 0;
-    if (!name || !product || !(factor > 0)) continue;
-    const g = groups.get(name) ?? { name, unit: (asString(x.unit, 20) ?? "").trim() || "حبة", stock: (asString(x.stock, 100) ?? "").trim(), products: [] };
-    if (!g.stock) g.stock = (asString(x.stock, 100) ?? "").trim();
-    g.products.push({ name: product, factor: Math.round(factor * 1000) / 1000 });
+    const stock = (asString(x.stock, 100) ?? "").trim();
+    // سطر بلا صنف مقبول إن حُدّدت مادة المخزون: البند يُحسب من استهلاك مادته
+    if (!name || (product ? !(factor > 0) : !stock)) continue;
+    const g = groups.get(name) ?? { name, unit: (asString(x.unit, 20) ?? "").trim() || "حبة", stock, products: [] };
+    if (!g.stock) g.stock = stock;
+    if (product) g.products.push({ name: product, factor: Math.round(factor * 1000) / 1000 });
     groups.set(name, g);
   }
   const list = [...groups.values()];

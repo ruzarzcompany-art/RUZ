@@ -26,6 +26,7 @@ export function prepHtml(d) {
   const materials = d.materials ?? [];
   const groups = (d.groups ?? []).filter((g) => g.prepare > 0);
   const unlinked = (d.groups ?? []).filter((g) => g.missing.length);
+  const lastSameDate = groups.find((g) => g.lastSame)?.lastSame.date ?? "";
   const rising = d.items.filter((i) => i.trend === "up").slice(0, 8);
   const rows = d.items
     .map((i, k) => {
@@ -48,7 +49,7 @@ export function prepHtml(d) {
 <div class="mr-kpi"><span>متوسط 30 يوماً</span><strong>${e.avg30Sales === null ? "—" : n0(e.avg30Sales)}</strong><em>ريال</em></div>
 </div>
 ${groups.length ? `<h2>ما يُحضَّر <small>يُرسل لمدير المطعم · الحد الأعلى = الكمية + ${Math.round(b.buffer * 100)}٪</small></h2><div class="mr-big">${groups.map((g) => `<div><span>${esc(g.name)}${g.stock ? ` · ${esc(g.stock)}` : ""}</span><strong>${q2(g.prepare)}</strong><em>${esc(g.unit)}${g.plates !== null ? ` ≈ ${n0(g.plates)} ${esc(g.countUnit)}` : ""} · الحد الأعلى ${q2(g.limit)}</em></div>`).join("")}</div>
-<table><thead><tr><th>البند</th><th class="num">يوم ${esc(d.weekday)} الماضي${groups[0].lastSame ? ` (${esc(groups[0].lastSame.date.slice(5))})` : ""}</th><th class="num">متوسط آخر 4</th><th class="num">متوسط ${Math.max(...groups.map((g) => g.weeks))} أسبوعاً</th><th>حضّر</th><th>الحد الأعلى</th><th>خطأ التوقّع</th><th>المحضَّر فعلاً</th><th>المتبقي آخر اليوم</th></tr></thead><tbody>${groups.map((g) => `<tr><td><strong>${esc(g.name)}</strong> <small style="color:var(--mute)">${esc(g.countUnit)}</small></td><td class="num">${g.lastSame ? q2(g.lastSame.value) : "—"}</td><td class="num">${q2(g.avg4)}</td><td class="num">${q2(g.avgAll)}</td><td class="do">${q2(g.prepare)} <small>${esc(g.unit)}</small></td><td class="num">${q2(g.limit)}</td><td class="num">${g.errorPct === null ? "—" : `±${g.errorPct}٪`}</td><td class="blank"></td><td class="blank"></td></tr>`).join("")}</tbody></table>` : ""}
+<table><thead><tr><th>البند</th><th class="num">يوم ${esc(d.weekday)} الماضي${lastSameDate ? ` (${esc(lastSameDate.slice(5))})` : ""}</th><th class="num">متوسط آخر 4</th><th class="num">متوسط ${Math.max(...groups.map((g) => g.weeks))} أسبوعاً</th><th>حضّر</th><th>الحد الأعلى</th><th>خطأ التوقّع</th><th>المحضَّر فعلاً</th><th>المتبقي آخر اليوم</th></tr></thead><tbody>${groups.map((g) => `<tr><td><strong>${esc(g.name)}</strong> <small style="color:var(--mute)">${esc(g.countUnit)}</small></td><td class="num">${g.lastSame ? q2(g.lastSame.value) : g.stockBasis ? `${q2(g.stockBasis.yesterday)} <small>آخر يوم</small>` : "—"}</td><td class="num">${g.lastSame ? q2(g.avg4) : g.stockBasis ? `${q2(g.stockBasis.avg7)} <small>7 أيام</small>` : "—"}</td><td class="num">${g.lastSame ? q2(g.avgAll) : "—"}</td><td class="do">${q2(g.prepare)} <small>${esc(g.unit)}</small></td><td class="num">${q2(g.limit)}</td><td class="num">${g.errorPct === null ? "—" : `±${g.errorPct}٪`}</td><td class="blank"></td><td class="blank"></td></tr>`).join("")}</tbody></table>` : ""}
 ${unlinked.length ? `<ul class="mr-notes">${unlinked.map((g) => (g.prepare > 0 ? `<li class="n-warn">«${esc(g.name)}»: لا مبيعات محفوظة باسم ${esc(g.missing.join("، "))} — إن كان الاسم في فوديكس مختلفاً فصحّحه من «بنود التحضير» أسفل الصفحة.</li>` : `<li class="n-bad">«${esc(g.name)}» غير مربوط فلا يُرسل: لم يُعثر على ${esc(g.missing.join("، "))} — صحّح الاسم من «بنود التحضير» أسفل الصفحة.</li>`)).join("")}</ul>` : ""}
 ${materials.length ? `<h2>مواد المخزون الرئيسية <small>استهلاك آخر 7 أيام حسب وصفات فوديكس، منسوباً لمبيعات اليوم المتوقعة، مع هامش ${Math.round(b.buffer * 100)}٪</small></h2><div class="mr-big">${materials.slice(0, MAIN_MATERIALS).map((m) => `<div><span>${esc(m.name)}</span><strong>${q2(m.prepare)}</strong><em>${esc(m.unit)} · متوسط 7 أيام ${q2(m.avg7)} · آخر يوم ${q2(m.yesterday)}</em></div>`).join("")}</div>` : ""}
 <h2>ما يُباع من كل صنف <small>عدد المبيع المتوقع من الصنف</small></h2>
@@ -99,7 +100,7 @@ function componentRow(c = { group: "", unit: "حبة", stock: "", product: "", f
 }
 
 async function saveComponents(button) {
-  const rows = [...el("prep-components").children].map((tr) => tr._value()).filter((x) => x.group && x.product && x.factor > 0);
+  const rows = [...el("prep-components").children].map((tr) => tr._value()).filter((x) => x.group && (x.product ? x.factor > 0 : x.stock));
   setBusy(button, true);
   const res = await api("/finance/prep-plan/groups", { method: "PUT", body: { branchId: state.branchId(), rows, auto: el("prep-auto").value === "1", sendTime: el("prep-send-time").value, reportTime: el("prep-report-time").value } });
   setBusy(button, false);
@@ -145,7 +146,7 @@ export async function loadPrep() {
   const options = (id, names) => el(id).replaceChildren(...(names ?? []).map((n) => Object.assign(document.createElement("option"), { value: n })));
   options("prep-item-names", res.itemNames);
   options("prep-material-names", res.materialNames);
-  const rows = (res.groupConfig ?? []).flatMap((g) => g.products.map((p) => ({ group: g.name, unit: g.unit, stock: g.stock, product: p.name, factor: p.factor })));
+  const rows = (res.groupConfig ?? []).flatMap((g) => (g.products.length ? g.products : [{ name: "", factor: "" }]).map((p) => ({ group: g.name, unit: g.unit, stock: g.stock, product: p.name, factor: p.factor })));
   el("prep-components").replaceChildren(...(rows.length ? rows : [undefined]).map((c) => componentRow(c)));
   el("prep-defaults-note").hidden = Boolean(res.groupsSaved);
   el("prep-auto").value = res.settings?.auto === false ? "0" : "1";
@@ -179,7 +180,7 @@ export function reportHtml(d) {
 <div class="mr-kpis"><div class="mr-kpi"><span>تكلفة زيادة التحضير</span><strong>${q2(s.overCost)}</strong><em>ريال</em></div><div class="mr-kpi"><span>أيام أُرسلت خطتها</span><strong>${s.daysWithPlan}</strong><em>من ${s.days} يوماً</em></div></div>
 ${summary}
 ${d.days.length ? d.days.map(dayTable).join("") : '<p style="color:var(--mute)">لا أيام مكتملة في هذه الفترة.</p>'}
-<p class="mr-foot">المحضَّر = المنتَج المسجَّل في فوديكس، وإن لم يُسجَّل إنتاج فالمباع + الهدر المسجَّل. الزيادة = المحضَّر − الأكبر من (الحد الأعلى، المباع): ما بيع لا يُحسب زيادة ولو تجاوز الحد. تكلفة الزيادة بسعر الوحدة في المخزون. الهدر غير المسجَّل في فوديكس لا يظهر هنا — يكشفه الجرد. خطأ التوقّع: موجب = توقّعنا أكثر مما بيع.</p>
+<p class="mr-foot">المحضَّر = المنتَج المسجَّل في فوديكس، وإن لم يُسجَّل إنتاج فالمباع + الهدر المسجَّل. الزيادة = المحضَّر − الأكبر من (الحد الأعلى، المباع): ما بيع لا يُحسب زيادة ولو تجاوز الحد. تكلفة الزيادة بسعر الوحدة في المخزون، وهي للمراجعة والمساءلة لا للخصم: قد يكون سببها خارجاً عن مدير المطعم. الهدر غير المسجَّل في فوديكس لا يظهر هنا — يكشفه الجرد. خطأ التوقّع: موجب = توقّعنا أكثر مما بيع.</p>
 </div></article>`;
 }
 
