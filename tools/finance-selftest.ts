@@ -32,7 +32,7 @@ import {
 } from "../server/finance.js";
 import { CARD_PAYMENT, cardAmountGap, matchCardCharges, matchCardFunding, norm, parseCardDescription, suggestCardRule, suggestCardSupplier } from "../server/bank.js";
 import { buildStatement } from "../server/incomeStatement.js";
-import { addDays, buildAdvice, buildPrepPlan, DEFAULT_COMPONENTS, hourLabel, prepPlanMessages, weekdayOf } from "../server/salesInsights.js";
+import { addDays, buildAdvice, buildPrepPlan, hourLabel, prepPlanMessages, renameFromProducts, roundUpForUnit, weekdayOf } from "../server/salesInsights.js";
 import {
   MODULE_DELETE_GRADE,
   MODULE_INDEX,
@@ -858,39 +858,65 @@ check("النصائح: مبيعات التعادل اليومية وساعات �
   return String(advice.length) + " نصائح";
 });
 
-check("خطة التحضير: التوقّع الموزون، هامش الأمان، والمكوّنات", () => {
-  // 35 يوم عمل: ربع الدجاج 40 يومياً و80 يوم الجمعة، ونصف الدجاج 10 ثابتة
-  const dates = Array.from({ length: 35 }, (_, i) => addDays("2026-11-06", i));
-  const items = dates.flatMap((date) => [
-    { date, name: "Quarter grill", quantity: weekdayOf(date) === 5 ? 80 : 40 },
-    { date, name: "Half grill rose rice", quantity: 10 },
+check("خطة التحضير: متوسط اليوم نفسه، اليوم الجاري خارج الحساب، الأسماء العربية، والمواد", () => {
+  // 35 يوم عمل مكتمل: ربع الدجاج 40 يومياً و80 يوم الجمعة، ونصف الدجاج 10 ثابتة
+  const dates = Array.from({ length: 35 }, (_, i) => addDays("2026-11-05", i));
+  const today = "2026-12-10"; // الخميس، يوم جارٍ ناقص: طلبان فقط حتى الآن
+  const items = [
+    ...dates.flatMap((date) => [
+      // الفواتير القديمة باسم فوديكس الثاني (الإنجليزي) والأحدث بالعربي — الصنف نفسه برمزه
+      { date, name: date < "2026-12-01" ? "Quarter grill" : "ربع شواية", sku: "sk-1", quantity: weekdayOf(date) === 5 ? 80 : 40 },
+      { date, name: "Half grill rose rice", sku: "sk-2", quantity: 10 },
+    ]),
+    { date: today, name: "ربع شواية", sku: "sk-1", quantity: 2 },
+  ];
+  const rename = renameFromProducts([
+    { sku: "sk-1", name: "ربع شواية", name_localized: "Quarter grill" },
+    { sku: "sk-2", name: "نص شواية روز ارز", name_localized: "Half grill rose rice" },
   ]);
-  const plan = buildPrepPlan({ target: "2026-12-11", openDates: dates, items, itemHours: [{ name: "Quarter grill", hour: 13, quantity: 500 }, { name: "Quarter grill", hour: 21, quantity: 300 }, { name: "Quarter grill", hour: 16, quantity: 20 }], daySales: dates.map((date) => ({ date, sales: 5000, orders: 120 })), components: DEFAULT_COMPONENTS });
+  const materials = [...dates.flatMap((date) => [
+    { date, name: "دجاج 1000", unit: "حبه", quantity: weekdayOf(date) === 5 ? 25 : 15, cost: 150 },
+    { date, name: "بخارى تحضير", unit: "كيلوجرام", quantity: 3.1, cost: 20 },
+  ]), { date: today, name: "دجاج 1000", unit: "حبه", quantity: 1, cost: 10 }];
+  const daySales = [...dates.map((date) => ({ date, sales: weekdayOf(date) === 5 ? 8000 : 5000, orders: 120 })), { date: today, sales: 200, orders: 4 }];
+  const plan = buildPrepPlan({ target: "2026-12-11", today, openDates: daySales.map((d) => d.date), items, itemHours: [{ name: "Quarter grill", sku: "sk-1", hour: 13, quantity: 500 }, { name: "ربع شواية", sku: "sk-1", hour: 21, quantity: 300 }, { name: "Quarter grill", sku: "sk-1", hour: 16, quantity: 20 }], daySales, components: [{ name: "دجاج (حبة)", match: "quarter grill", factor: 0.25 }, { name: "دجاج (حبة)", match: "نص شواية", factor: 0.5 }], materials, rename });
   assert.equal(plan.weekday, "الجمعة");
-  const quarter = plan.items.find((i) => i.name === "Quarter grill")!;
+  assert.equal(plan.basis.yesterday, "2026-12-09", "اليوم الجاري لا يُعدّ آخر يوم");
+  assert.deepEqual(plan.items.map((i) => i.name), ["ربع شواية", "نص شواية روز ارز"]);
+  const quarter = plan.items[0];
   assert.equal(quarter.sameWeekday, 80);
   assert.equal(quarter.yesterday, 40);
-  // 0.5×80 + 0.3×(6×40+80)/7 + 0.2×(26×40+4×80)/30 = 40 + 13.71 + 9.07 = 62.8 ← +10٪ = 70
-  assert.equal(quarter.forecast, 62.8);
-  assert.equal(quarter.prepare, 70);
+  assert.equal(quarter.avg7, 45.7);
+  // متوسط الجمعات 80 × زخم 1 (المبيعات ثابتة) ← +10٪ = 88
+  assert.equal(quarter.forecast, 80);
+  assert.equal(quarter.prepare, 88);
+  assert.equal(quarter.trend, "flat", "اليوم الناقص لا يصنع اتجاه نزول وهمياً");
   assert.equal(quarter.bestWeekday, "الجمعة");
   assert.deepEqual(quarter.peakHours, ["1 ظهراً", "9 مساءً"]);
-  const half = plan.items.find((i) => i.name === "Half grill rose rice")!;
-  assert.equal(half.prepare, 11);
-  // الدجاج بالحبة: 62.8 × 0.25 + 10 × 0.5 = 20.7 ← 23 بهامش الأمان
-  assert.equal(plan.components[0].name, "دجاج (حبة)");
-  assert.equal(plan.components[0].forecast, 20.7);
-  assert.equal(plan.components[0].prepare, 23);
-  assert.equal(plan.expected.sales, 5000);
+  assert.equal(plan.items[1].prepare, 11);
+  // المكوّن اليدوي يطابق الاسم القديم أو العربي: 80 × 0.25 + 10 × 0.5 = 25 ← 28
+  assert.equal(plan.components[0].forecast, 25);
+  assert.equal(plan.components[0].prepare, 28);
+  assert.equal(plan.expected.sales, 8000);
+  // المواد: آخر 7 أيام 115 حبة على 38000 ريال × 8000 متوقعة = 24.2 ← +10٪ = 27 حبة (عدد صحيح)
+  // والأرز 21.7 كجم على 38000 × 8000 = 4.57 ← 5.03 ← 5.5
+  assert.deepEqual(plan.materials.map((m) => [m.name, m.prepare]), [["دجاج 1000", 27], ["بخارى تحضير", 5.5]]);
+  assert.equal(plan.materials[0].yesterday, 15);
+  // الزخم: أسبوع أخير أضعف 30٪ يُحصر عند −15٪
+  const weak = buildPrepPlan({ target: "2026-12-11", today, openDates: dates, items, itemHours: [], daySales: dates.map((date, k) => ({ date, sales: k >= 28 ? 3000 : 5000, orders: 100 })), components: [], rename });
+  assert.equal(weak.basis.momentumPct, -15);
+  assert.equal(weak.items[0].forecast, 68);
+  assert.equal(roundUpForUnit(0.123, "كيلوجرام"), 0.13);
+  assert.equal(roundUpForUnit(12.2, "كيلوجرام"), 13);
   // رسالة واتساب: تحمل الكميات، وتُقسَّم عند تجاوز الحد
   const one = prepPlanMessages(plan, "الخبر 1");
   assert.equal(one.length, 1);
   assert.match(one[0], /خطة تحضير يوم الجمعة 2026-12-11/);
-  assert.match(one[0], /دجاج \(حبة\): \*23\*/);
-  assert.match(one[0], /Quarter grill: \*70\*/);
+  assert.match(one[0], /دجاج 1000: \*27\* حبه/);
+  assert.match(one[0], /ربع شواية: \*88\*/);
   const many = prepPlanMessages(plan, "الخبر 1", 180);
   assert.ok(many.length > 1 && many.every((m) => m.length <= 260));
-  return "ربع الدجاج 70 ونصفه 11 ← 23 حبة دجاج";
+  return "ربع شواية 88 بالعربي، دجاج 27 حبة من الوصفات، واليوم الجاري خارج الحساب";
 });
 
 check("تقرير الشهر: الشهر الجاري يُحمَّل نصيب أيامه من البنود الدورية، والسلف خارج المصاريف", () => {
