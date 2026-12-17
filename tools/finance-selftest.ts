@@ -944,6 +944,14 @@ check("خطة التحضير: التوقّع يصحّح نفسه من أخطاء
   // جمعة شاذة (عيد: 400 بدل 100) لا تقلب التوقّع
   const spike = (d: string) => (d === "2026-11-27" ? 400 : 100);
   assert.ok(rawForecast(spike, dates, flat, 5) < 115, "القيمة الشاذة تُحصر عند 1.6 من الوسيط");
+  // سجل قديم بلا أصناف (أصفار 9 أسابيع) ثم 50 كل جمعة: الأصفار ليست مبيعات، والتوقّع 50 لا 1
+  const late = (d: string) => (d >= "2026-11-05" ? 50 : d === "2026-10-23" ? 0.5 : 0);
+  assert.equal(Math.round(rawForecast(late, dates, flat, 5)), 50);
+  const lateF = forecastSeries(late, dates, flat, "2026-12-11");
+  assert.deepEqual([Math.round(lateF.value), lateF.weeks, lateF.avgAll], [50, 5, 50]);
+  // نموّ حقيقي من 25 إلى 50 في آخر 5 أسابيع: لا يُحصر عند المستوى القديم
+  const grown = (d: string) => (d >= "2026-11-05" ? 50 : 25);
+  assert.ok(rawForecast(grown, dates, flat, 5) > 42, "الوسيط من الأسابيع الأحدث");
   // أسبوع أخير أضعف 30٪ في المبيعات: الزخم محصور عند −10٪
   const weak = (d: string) => (d >= "2026-12-03" ? 3500 : 5000);
   assert.equal(Math.round(rawForecast(() => 100, dates, weak, 5)), 90);

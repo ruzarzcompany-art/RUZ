@@ -219,16 +219,31 @@ export function momentumOf(open: string[], salesOf: At) {
 }
 
 /**
+ * أيام اليوم نفسه من الأسبوع التي للسلسلة فيها بيانات: تبدأ من أول يوم بيع فيه الصنف (فواتير
+ * ما قبل 1/11/2026 محفوظة بلا أصناف، وأصفارها ليست «مبيعات صفر») ثم آخر 13 منها.
+ */
+export function sameWeekdaysOf(at: At, open: string[], weekday: number) {
+  const all = open.filter((d) => weekdayOf(d) === weekday);
+  // البداية أول يوم بمبيعات فعلية: فاتورة شاردة (نصف حبة) في سجل فارغ لا تُعدّ بداية
+  const floor = median(all.map(at).filter((v) => v > 0)) * 0.25;
+  const first = all.findIndex((d) => at(d) > 0 && at(d) >= floor);
+  return first < 0 ? [] : all.slice(first).slice(-SAME_WEEKDAYS);
+}
+
+/**
  * التوقّع الخام ليوم من أيام الأسبوع: متوسط اليوم نفسه في آخر 13 أسبوعاً، الأحدث أثقل وزناً
- * (كل أسبوع أقدم ×0.8)، بعد حصر القيم الشاذة (عيد، مطر) بين نصف الوسيط و1.6 منه، ثم × الزخم.
+ * (كل أسبوع أقدم ×0.8)، بعد حصر القيم الشاذة (عيد، مطر، يوم ناقص السحب) بين نصف وسيط آخر
+ * 5 أسابيع و1.6 منه — الوسيط من الأحدث حتى لا يُحصر نموّ حقيقي بمستوى قديم — ثم × الزخم.
  * `open` أيام العمل المكتملة قبل اليوم المطلوب مرتبة تصاعدياً.
  */
 export function rawForecast(at: At, open: string[], salesOf: At, weekday: number) {
-  const values = open.filter((d) => weekdayOf(d) === weekday).slice(-SAME_WEEKDAYS).map(at);
+  const values = sameWeekdaysOf(at, open, weekday).map(at);
   let base: number;
-  if (values.length < 2) base = mean(open.slice(-30).map(at)) ?? 0;
-  else {
-    const mid = median(values);
+  if (values.length < 2) {
+    const firstDay = open.findIndex((d) => at(d) > 0);
+    base = firstDay < 0 ? 0 : (mean(open.slice(firstDay).slice(-30).map(at)) ?? 0);
+  } else {
+    const mid = median(values.slice(-5));
     let total = 0;
     let weights = 0;
     values.forEach((v, i) => {
@@ -262,7 +277,7 @@ export function forecastSeries(at: At, open: string[], salesOf: At, target: stri
     }
   }
   const correction = ratios.length >= 7 ? clamp(median(ratios), 0.9, 1.1) : 1;
-  const same = open.filter((d) => weekdayOf(d) === weekday).slice(-SAME_WEEKDAYS);
+  const same = sameWeekdaysOf(at, open, weekday);
   const lastSame = same[same.length - 1] ?? null;
   return {
     value: raw * correction,
