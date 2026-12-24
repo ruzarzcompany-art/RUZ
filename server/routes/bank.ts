@@ -86,7 +86,7 @@ bankRouter.post("/bank/import", ...canManage, async (req: AuthedRequest, res: Re
       account,
       from: dates[0],
       to: dates[dates.length - 1],
-      message: `كشف البطاقة: أُضيفت ${result.inserted} عملية${result.skipped ? ` (وتُجوهلت ${result.skipped} مكررة رُفعت سابقاً)` : ""} من ${dates[0]} إلى ${dates[dates.length - 1]}.${pending ? ` وتُركت ${pending} عملية «غير مفوترة» حتى تُقيَّد وتظهر في الكشف القادم.` : ""}`,
+      message: `كشف البطاقة: أُضيفت ${result.inserted} عملية${result.skipped ? ` (وتُجوهلت ${result.skipped} مكررة رُفعت سابقاً)` : ""} من ${dates[0]} إلى ${dates[dates.length - 1]}.${pending ? ` وتُركت ${pending} عملية «معلّقة» حتى تُقيَّد وتظهر في الكشف القادم.` : ""}`,
     });
     return;
   }
