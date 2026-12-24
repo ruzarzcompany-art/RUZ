@@ -159,7 +159,7 @@ function cardHeader(matrix) {
 
 /**
  * عمليات كشف البطاقة: DR شراء (مدين)، CR سداد وارد أو مرتجع (دائن).
- * الكشف يعرض تاريخين؛ الأسبق هو يوم الشراء والأحدث يوم القيد. «غير مفوتر» تُترك حتى تُقيَّد.
+ * الكشف يعرض تاريخين؛ الأسبق هو يوم الشراء والأحدث يوم القيد. «غير مفوتر» مقيَّدة فتُقبل، والمعلّقة تُترك حتى تُقيَّد.
  */
 export function cardRowsFromSheet(matrix, col) {
   const out = [];
@@ -174,7 +174,7 @@ export function cardRowsFromSheet(matrix, col) {
     const amount = Math.abs(num(raw));
     if (!amount) continue;
     const status = col.status >= 0 ? String(r[col.status] ?? "") : "";
-    if (/غير مفوتر|unbilled|pending/i.test(status)) {
+    if (/pending|معلّ?ق/i.test(status)) {
       pending++;
       continue;
     }
